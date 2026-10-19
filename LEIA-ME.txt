@@ -1,0 +1,18 @@
+FLAVIOMETRO BOT | Preparação para Railway
+
+Etapa concluída: adaptação local. Este pacote não foi publicado.
+A inscrição no canal @flaviometro continua obrigatória.
+O texto existente foi preservado.
+
+Configuração para a próxima etapa:
+1. Criar um serviço Railway usando este Dockerfile.
+2. Cadastrar TELEGRAM_BOT_TOKEN privadamente nas variáveis do serviço.
+3. Montar volume em /data e definir DATA_DIR=/data/flaviobot.
+4. Manter apenas uma réplica e desativar suspensão por inatividade.
+5. Parar o processo e o loop run.sh do Grok antes de ativar esta cópia.
+6. Conferir logs, inscrição de membro/não membro e download real.
+
+Sem token, o serviço não inicia. Não há token ou cookies neste pacote.
+Cookies de login, se necessários, devem ser instalados privadamente no volume.
+Não foi testado acesso real às redes sociais nem compilação Docker.
+As dependências serão resolvidas durante a compilação; sua instalação ainda precisa ser verificada.
