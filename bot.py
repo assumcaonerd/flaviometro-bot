@@ -338,7 +338,7 @@ def fetch_with_subs(url):
     if site == "instagram" and (not cookie_for("instagram") or LOGIN_RX.search(log)):
         raise FetchError("O Instagram exige login para esse conteúdo. 🔐 É preciso colocar os cookies de uma conta logada "
                          "(arquivo instagram.txt) no computador do bot. Stories e destaques sempre precisam disso.", log)
-    if site == "facebook" and re.search(r"facebook\\.com/login|log ?in (?:required|to)|sign in|use --cookies", log, re.I):
+    if site == "facebook" and re.search(r"facebook\.com/login|log ?in (?:required|to)|sign in|use --cookies", log, re.I):
         raise FetchError("O Facebook redirecionou o link para a tela de login. Não consegui acessar esse vídeo pelo bot.", log)
     if cookie_for(site) is None and re.search(r"log ?in (?:required|to)|sign in|requires? (?:login|auth)|age.restrict|use --cookies", log, re.I):
         raise FetchError(f"O {SITES[site][0]} pediu login para esse conteúdo. Ele pode ser privado ou restrito por idade.", log)
