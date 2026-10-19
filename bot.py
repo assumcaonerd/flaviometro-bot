@@ -249,6 +249,67 @@ def run_gallerydl(site, url, d):
     r = subprocess.run(cmd + [url], capture_output=True, text=True, timeout=1200)
     return r.stdout + r.stderr
 
+def run_cobalt(url, d):
+    # Fallback opcional para links públicos do Facebook. O endpoint deve ficar
+    # acessível apenas pela rede privada do Railway.
+    api = os.environ.get("COBALT_API_URL", "").strip().rstrip("/")
+    if not api:
+        return "[cobalt] COBALT_API_URL não configurada"
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    key = os.environ.get("COBALT_API_KEY", "").strip()
+    if key:
+        headers["Authorization"] = f"Api-Key {key}"
+    response = requests.post(
+        api + "/",
+        json={"url": url, "downloadMode": "auto", "videoQuality": "max", "filenameStyle": "basic"},
+        headers=headers, timeout=(15, 120))
+    response.raise_for_status()
+    try:
+        data = response.json()
+    except ValueError as e:
+        raise FetchError("A alternativa do Facebook respondeu em formato inesperado.") from e
+    status = data.get("status")
+    if status == "error":
+        code = data.get("error", {}).get("code", "erro_desconhecido")
+        return f"[cobalt] {code}"
+    if status == "picker":
+        video = next((item for item in data.get("picker", []) if item.get("type") == "video"), None)
+        if not video:
+            return "[cobalt] nenhum vídeo disponível no link"
+        media_url = video.get("url")
+        filename = "facebook_" + uuid.uuid4().hex[:8] + ".mp4"
+    elif status in ("tunnel", "redirect"):
+        media_url = data.get("url")
+        filename = data.get("filename") or ("facebook_" + uuid.uuid4().hex[:8] + ".mp4")
+    else:
+        return f"[cobalt] resposta não compatível: {status or 'sem status'}"
+    media_url = requests.compat.urljoin(api + "/", media_url or "")
+    if requests.utils.urlparse(media_url).scheme not in ("http", "https"):
+        raise FetchError("A alternativa do Facebook devolveu um endereço inválido.")
+    safe_name = os.path.basename(filename.replace("\\\\", "/"))
+    ext = os.path.splitext(safe_name)[1].lower()
+    if ext not in VIDEO_EXT:
+        ext = ".mp4"
+    path = os.path.join(d, "facebook_" + uuid.uuid4().hex[:8] + ext)
+    total = 0
+    with requests.get(media_url, headers={"User-Agent": UA}, stream=True, timeout=(15, 180)) as media:
+        media.raise_for_status()
+        length = int(media.headers.get("Content-Length") or 0)
+        if length > 512 * 1024 * 1024:
+            raise FetchError("O vídeo do Facebook é grande demais para processar.")
+        with open(path, "wb") as out:
+            for chunk in media.iter_content(1 << 16):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > 512 * 1024 * 1024:
+                    raise FetchError("O vídeo do Facebook é grande demais para processar.")
+                out.write(chunk)
+    if total < 10000:
+        os.remove(path)
+        raise FetchError("O Facebook não entregou um arquivo de vídeo válido.")
+    return "[cobalt] download concluído"
+
 def run_instaloader(site, url, d):
     import instaloader, http.cookiejar
     sc = re.search(r"/(?:p|reels?|tv)/([A-Za-z0-9_-]+)", url)
@@ -311,6 +372,8 @@ def fetch_with_subs(url):
         steps = ["ytdlp", "kwai"]
     elif site == "youtube":
         steps = ["ytdlp", "ytdlp"]
+    elif site == "facebook":
+        steps = ["ytdlp", "gallerydl", "cobalt"]
     else:
         steps = ["ytdlp", "gallerydl"]
     for s in steps:
@@ -319,6 +382,7 @@ def fetch_with_subs(url):
             elif s == "gallerydl": log += run_gallerydl(site, url, d)
             elif s == "instaloader": log += run_instaloader(site, url, d)
             elif s == "kwai": kwai_fallback(url, d)
+            elif s == "cobalt": log += run_cobalt(url, d)
         except FetchError: raise
         except Exception as e:
             log += f"\n[{s}] {e}"
@@ -334,6 +398,10 @@ def fetch_with_subs(url):
     if site == "instagram" and (not cookie_for("instagram") or LOGIN_RX.search(log)):
         raise FetchError("O Instagram exige login para esse conteúdo. 🔐 É preciso colocar os cookies de uma conta logada "
                          "(arquivo instagram.txt) no computador do bot. Stories e destaques sempre precisam disso.", log)
+    if site == "facebook" and not os.environ.get("COBALT_API_URL"):
+        raise FetchError("O Facebook bloqueou o acesso automático a este link. Para habilitar vídeos públicos, falta configurar a alternativa do Facebook no Railway.", log)
+    if site == "facebook":
+        raise FetchError("Não consegui acessar esse vídeo do Facebook. O link precisa estar público e disponível sem login.", log)
     if cookie_for(site) is None and re.search(r"log ?in (?:required|to)|sign in|requires? (?:login|auth)|age.restrict|use --cookies", log, re.I):
         raise FetchError(f"O {SITES[site][0]} pediu login para esse conteúdo. Ele pode ser privado ou restrito por idade.", log)
     raise FetchError("Não consegui baixar. O link pode não ter mídia, ser privado ou ter sido removido.", log)
