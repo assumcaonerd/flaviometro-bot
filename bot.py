@@ -191,8 +191,12 @@ def media_files(d):
 OUT_TMPL = "%(uploader_id,uploader|NA).40B_%(id).60B_%(autonumber)s.%(ext)s"
 YT_ARGS = ["--no-playlist", "--js-runtimes", "bun", "--extractor-args", "youtube:player_client=mweb,web_embedded,default"]
 
+def ytdlp_http_args(site):
+    # Facebook pode bloquear a extração quando a requisição não imita um navegador.
+    return ["--impersonate", "chrome-99"] if site == "facebook" else ["--user-agent", UA]
+
 def ytdlp_base(site, d):
-    cmd = [YTDLP, "--no-warnings", "--no-progress", "-o", f"{d}/{OUT_TMPL}", "--user-agent", UA]
+    cmd = [YTDLP, "--no-warnings", "--no-progress", "-o", f"{d}/{OUT_TMPL}"] + ytdlp_http_args(site)
     if site == "youtube": cmd += YT_ARGS
     c = cookie_for(site)
     if c: cmd += ["--cookies", c]
@@ -200,7 +204,7 @@ def ytdlp_base(site, d):
 
 def run_ytdlp(site, url, d):
     cmd = [YTDLP, "--no-warnings", "--no-progress", "-o", f"{d}/{OUT_TMPL}",
-           "--merge-output-format", "mp4", "--user-agent", UA]
+           "--merge-output-format", "mp4"] + ytdlp_http_args(site)
     if site == "youtube":
         cmd += YT_ARGS + ["-S", "res:1080,fps,vcodec:h264,acodec:m4a",
                 "-f", "bv*[filesize<42M][format_id!$=-sr]+ba[abr<=160]/bv*[filesize_approx<42M][format_id!$=-sr]+ba[abr<=160]"
@@ -334,6 +338,8 @@ def fetch_with_subs(url):
     if site == "instagram" and (not cookie_for("instagram") or LOGIN_RX.search(log)):
         raise FetchError("O Instagram exige login para esse conteúdo. 🔐 É preciso colocar os cookies de uma conta logada "
                          "(arquivo instagram.txt) no computador do bot. Stories e destaques sempre precisam disso.", log)
+    if site == "facebook" and re.search(r"facebook\\.com/login|log ?in (?:required|to)|sign in|use --cookies", log, re.I):
+        raise FetchError("O Facebook redirecionou o link para a tela de login. Não consegui acessar esse vídeo pelo bot.", log)
     if cookie_for(site) is None and re.search(r"log ?in (?:required|to)|sign in|requires? (?:login|auth)|age.restrict|use --cookies", log, re.I):
         raise FetchError(f"O {SITES[site][0]} pediu login para esse conteúdo. Ele pode ser privado ou restrito por idade.", log)
     raise FetchError("Não consegui baixar. O link pode não ter mídia, ser privado ou ter sido removido.", log)
