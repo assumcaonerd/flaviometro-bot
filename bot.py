@@ -403,7 +403,7 @@ def fetch_with_subs(url):
     if site == "facebook" and not os.environ.get("COBALT_API_URL"):
         raise FetchError("O Facebook bloqueou o acesso automático a este link. Para habilitar vídeos públicos, falta configurar a alternativa do Facebook no Railway.", log)
     if site == "facebook":
-        raise FetchError("Não consegui acessar esse vídeo do Facebook. O link precisa estar público e disponível sem login.", log)
+        raise FetchError("Não consegui baixar este vídeo do Facebook. Ele precisa estar público e acessível sem login. Se estiver público, a alternativa pode estar temporariamente indisponível.", log)
     if cookie_for(site) is None and re.search(r"log ?in (?:required|to)|sign in|requires? (?:login|auth)|age.restrict|use --cookies", log, re.I):
         raise FetchError(f"O {SITES[site][0]} pediu login para esse conteúdo. Ele pode ser privado ou restrito por idade.", log)
     raise FetchError("Não consegui baixar. O link pode não ter mídia, ser privado ou ter sido removido.", log)
