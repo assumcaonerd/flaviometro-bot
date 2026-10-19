@@ -383,7 +383,9 @@ def fetch_with_subs(url):
             elif s == "instaloader": log += run_instaloader(site, url, d)
             elif s == "kwai": kwai_fallback(url, d)
             elif s == "cobalt": log += run_cobalt(url, d)
-        except FetchError: raise
+        except FetchError as e:
+            if s != "cobalt": raise
+            log += f"\\n[cobalt] {e}"
         except Exception as e:
             log += f"\n[{s}] {e}"
         files = media_files(d)
