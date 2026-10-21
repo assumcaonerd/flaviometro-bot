@@ -204,7 +204,7 @@ def ytdlp_base(site, d):
 
 def run_ytdlp(site, url, d):
     cmd = [YTDLP, "--no-warnings", "--no-progress", "-o", f"{d}/{OUT_TMPL}",
-           "--merge-output-format", "mp4"] + ytdlp_http_args(site)
+           "--merge-output-format", "mp4", "--write-info-json", "--no-playlist"] + ytdlp_http_args(site)
     if site == "youtube":
         cmd += YT_ARGS + ["-S", "res:1080,fps,vcodec:h264,acodec:m4a",
                 "-f", "bv*[filesize<42M][format_id!$=-sr]+ba[abr<=160]/bv*[filesize_approx<42M][format_id!$=-sr]+ba[abr<=160]"
@@ -247,26 +247,57 @@ def fetch_subs(site, url, d):
     return [(k, picked[k]) for k in ("pt", "en") if k in picked]
 
 
+def metadata_records(info):
+    # gallery-dl retorna listas [tipo, URL?, metadados]; yt-dlp usa dicionários.
+    if isinstance(info, dict):
+        yield info
+        yield from metadata_records(info.get("entries"))
+    elif isinstance(info, (list, tuple)):
+        for item in info:
+            if isinstance(item, (dict, list, tuple)):
+                yield from metadata_records(item)
+
+
 def caption_from_metadata(info):
-    for key in ("description", "caption", "text", "title"):
-        value = info.get(key) if isinstance(info, dict) else None
-        if isinstance(value, (list, tuple)):
-            value = "\n".join(str(item) for item in value if item)
-        if not isinstance(value, str):
-            continue
-        value = htmlmod.unescape(value)
-        value = re.sub(r"<br\s*/?>", "\n", value, flags=re.I)
-        value = re.sub(r"<[^>]+>", "", value)
-        value = "\n".join(line.rstrip() for line in value.splitlines()).strip()
-        if value and not re.search(r"(?:facebook.{0,40}(?:log ?in|sign in)|(?:log ?in|sign in).{0,40}facebook)", value, re.I):
-            return value
+    records = list(metadata_records(info))
+    # O texto completo tem preferência sobre o título de um álbum ou vídeo.
+    for keys in (("description", "caption", "content", "text"), ("title",)):
+        for record in records:
+            for key in keys:
+                value = record.get(key)
+                if isinstance(value, (list, tuple)):
+                    value = "\n".join(item for item in value if isinstance(item, str))
+                if not isinstance(value, str):
+                    continue
+                value = htmlmod.unescape(value)
+                value = "\n".join(line.rstrip() for line in value.splitlines()).strip()
+                if value:
+                    return value
     return ""
 
-def fetch_post_caption(site, url):
+
+def job_directory(files):
+    relative = os.path.relpath(os.path.dirname(files[0]), OUT).split(os.sep)
+    if len(relative) >= 2 and relative[0] != "..":
+        return os.path.join(OUT, *relative[:2])
+    return None
+
+
+def fetch_post_caption(site, url, directory=None):
+    # Reaproveita o texto extraído no download, sem outra consulta à rede social.
+    if directory:
+        for path in sorted(glob.glob(os.path.join(directory, "**", "*.json"), recursive=True)):
+            try:
+                with open(path, encoding="utf-8") as source:
+                    caption = caption_from_metadata(json.load(source))
+                if caption:
+                    return caption
+            except (OSError, ValueError):
+                continue
     cookie = cookie_for(site)
     commands = [
-        [YTDLP, "--no-warnings", "--no-progress", "--skip-download", "--dump-single-json"]
-        + ytdlp_http_args(site),
+        [YTDLP, "--no-warnings", "--no-progress", "--skip-download", "--dump-single-json", "--no-playlist"]
+        + ytdlp_http_args(site) + (YT_ARGS if site == "youtube" else []),
         [GALLERYDL, "--dump-json", "-o", "user-agent=" + UA],
     ]
     if cookie:
@@ -304,7 +335,12 @@ def fetch_post_caption(site, url):
                 meta.setdefault(name, attrs.get("content", ""))
         for key in ("og:description", "twitter:description", "description", "og:title", "twitter:title"):
             caption = caption_from_metadata({"description": meta.get(key, "")})
-            if caption:
+            # Páginas de login e descrições genéricas não são texto da publicação.
+            if caption and not re.search(
+                    r"^(?:Instagram|Facebook|YouTube|TikTok|Pinterest|Kwai|X)$|"
+                    r"(?:log ?in|sign in|entr(?:ar|e)|iniciar sess[aã]o).{0,60}(?:facebook|instagram)|"
+                    r"(?:facebook|instagram).{0,60}(?:log ?in|sign in|entr(?:ar|e)|iniciar sess[aã]o)",
+                    caption, re.I):
                 return caption
     except Exception as e:
         logging.info("metadados da publicação indisponíveis via página: %s", type(e).__name__)
@@ -314,19 +350,22 @@ def send_post_caption(chat_id, caption, reply_to):
     prefix = "📝 Texto da publicação:\n"
     remaining = caption
     while remaining:
-        limit = 4000 - len(prefix)
-        if len(remaining) > limit:
-            split_at = remaining.rfind(" ", 0, limit)
-            if split_at < limit // 2: split_at = limit
-            part, remaining = remaining[:split_at].strip(), remaining[split_at:].strip()
-        else:
-            part, remaining = remaining, ""
-        bot.send_message(chat_id, prefix + part, reply_to_message_id=reply_to,
-                         allow_sending_without_reply=True)
+        # Conta unidades UTF-16 para manter margem mesmo com muitos emojis.
+        limit = 4000 - len(prefix.encode("utf-16-le")) // 2
+        part = remaining.encode("utf-16-le")[:limit * 2].decode("utf-16-le", errors="ignore")
+        if len(part) < len(remaining):
+            split_at = max(part.rfind("\n"), part.rfind(" "))
+            if split_at >= len(part) // 2:
+                part = part[:split_at + 1]
+        remaining = remaining[len(part):]
+        message = prefix + part
+        retry(lambda message=message: bot.send_message(
+            chat_id, message, reply_to_message_id=reply_to,
+            allow_sending_without_reply=True, parse_mode=None), "texto da publicação")
         prefix = ""
 
 def run_gallerydl(site, url, d):
-    cmd = [GALLERYDL, "--no-part", "-D", d, "-o", "user-agent=" + UA]
+    cmd = [GALLERYDL, "--no-part", "--write-info-json", "-D", d, "-o", "user-agent=" + UA]
     c = cookie_for(site)
     if c: cmd += ["--cookies", c]
     r = subprocess.run(cmd + [url], capture_output=True, text=True, timeout=1200)
@@ -343,7 +382,10 @@ def run_instaloader(site, url, d):
     if c:
         jar = http.cookiejar.MozillaCookieJar(c); jar.load(ignore_discard=True, ignore_expires=True)
         L.context._session.cookies.update(jar)
-    L.download_post(instaloader.Post.from_shortcode(L.context, sc.group(1)), target=sc.group(1))
+    post = instaloader.Post.from_shortcode(L.context, sc.group(1))
+    L.download_post(post, target=sc.group(1))
+    with open(os.path.join(d, "post.info.json"), "w", encoding="utf-8") as target:
+        json.dump({"caption": post.caption or ""}, target, ensure_ascii=False)
     return ""
 
 def kwai_fallback(url, d):
@@ -380,7 +422,7 @@ def fetch(url):
     site, files, _ = fetch_with_subs(url)
     return site, files
 
-def fetch_with_subs(url):
+def fetch_with_subs(url, include_subs=True):
     url = resolve_short(url.strip().rstrip(").,;!>"))
     site = detect(url)
     if not site: raise FetchError("Esse site não é suportado.")
@@ -408,7 +450,7 @@ def fetch_with_subs(url):
         files = media_files(d)
         if files:
             subs = []
-            if any(f.lower().endswith(VIDEO_EXT) for f in files):
+            if include_subs and any(f.lower().endswith(VIDEO_EXT) for f in files):
                 try: subs = fetch_subs(site, url, d)
                 except Exception as e: logging.warning(f"legendas: falha ignorada: {e}")
             return site, files, subs
@@ -602,15 +644,21 @@ def handle(m):
         notify = lambda t: bot.edit_message_text(t, m.chat.id, msg.message_id)
         files = []
         try:
-            site, files, subs = fetch_with_subs(url)
-            notify("🔎 Buscando o texto da publicação...")
-            post_caption = fetch_post_caption(site, url)
+            site, files, subs = fetch_with_subs(url, include_subs=False)
             notify(f"📤 Enviando {len(files)} arquivo(s)...")
             items, warns = prepare(files, notify)
             if items: send_items(m.chat.id, items, m.message_id)
-            if post_caption:
-                try: send_post_caption(m.chat.id, post_caption, m.message_id)
-                except Exception as e: logging.warning(f"texto da publicação não enviado: {e}")
+            if items:
+                notify("🔎 Buscando o texto da publicação...")
+                try:
+                    post_caption = fetch_post_caption(site, url, job_directory(files))
+                    if post_caption: send_post_caption(m.chat.id, post_caption, m.message_id)
+                    else: logging.info("texto da publicação indisponível (%s)", site)
+                except Exception as e: logging.warning("texto da publicação não enviado: %s", type(e).__name__)
+                if any(f.lower().endswith(VIDEO_EXT) for f in files):
+                    notify("📝 Verificando legendas do vídeo...")
+                    try: subs = fetch_subs(site, url, job_directory(files))
+                    except Exception as e: logging.warning("legendas indisponíveis: %s", type(e).__name__)
             for lang, f in subs:
                 try:
                     def sub(f=f, lang=lang):
@@ -629,11 +677,8 @@ def handle(m):
             except Exception: pass
         finally:
             if files:
-                job_dir = os.path.dirname(files[0])
-                # gallery-dl pode criar subdiretórios: localiza a pasta do pedido.
-                relative = os.path.relpath(job_dir, OUT).split(os.sep)
-                if len(relative) >= 2 and relative[0] != "..":
-                    shutil.rmtree(os.path.join(OUT, *relative[:2]), ignore_errors=True)
+                job_dir = job_directory(files)
+                if job_dir: shutil.rmtree(job_dir, ignore_errors=True)
 
 LAST_POLL = [time.time()]
 _orig_get_updates = apihelper.get_updates
@@ -658,12 +703,16 @@ if __name__ == "__main__":
     watchdog()
     while True:
         try:
-            logging.info("Bot iniciado")
+            logging.info("Bot iniciado; versão %s", os.environ.get("RAILWAY_GIT_COMMIT_SHA", "local"))
             offset = None
+            polling_logged = False
             while True:
                 try:
                     ups = bot.get_updates(offset=offset, timeout=20, long_polling_timeout=20, allowed_updates=["message", "channel_post", "callback_query", "my_chat_member"])
                     LAST_POLL[0] = time.time()
+                    if not polling_logged:
+                        logging.info("Telegram conectado; polling ativo")
+                        polling_logged = True
                 except Exception as e:
                     logging.warning(f"getUpdates falhou: {e}"); time.sleep(3); continue
                 for u in ups or []:
@@ -676,3 +725,4 @@ if __name__ == "__main__":
         except Exception:
             logging.exception("polling caiu, reiniciando")
             time.sleep(5)
+
