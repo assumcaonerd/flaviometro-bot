@@ -274,7 +274,7 @@ def fetch_post_caption(site, url):
             command += ["--cookies", cookie]
     for command in commands:
         try:
-            result = subprocess.run(command + [url], capture_output=True, text=True, timeout=90)
+            result = subprocess.run(command + [url], capture_output=True, text=True, timeout=35)
             if result.returncode and not result.stdout.strip():
                 continue
             raw = result.stdout.strip()
@@ -603,6 +603,7 @@ def handle(m):
         files = []
         try:
             site, files, subs = fetch_with_subs(url)
+            notify("🔎 Buscando o texto da publicação...")
             post_caption = fetch_post_caption(site, url)
             notify(f"📤 Enviando {len(files)} arquivo(s)...")
             items, warns = prepare(files, notify)
