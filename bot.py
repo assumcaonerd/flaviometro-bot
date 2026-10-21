@@ -246,6 +246,85 @@ def fetch_subs(site, url, d):
             picked[key] = f
     return [(k, picked[k]) for k in ("pt", "en") if k in picked]
 
+
+def caption_from_metadata(info):
+    for key in ("description", "caption", "text", "title"):
+        value = info.get(key) if isinstance(info, dict) else None
+        if isinstance(value, (list, tuple)):
+            value = "\n".join(str(item) for item in value if item)
+        if not isinstance(value, str):
+            continue
+        value = htmlmod.unescape(value)
+        value = re.sub(r"<br\s*/?>", "\n", value, flags=re.I)
+        value = re.sub(r"<[^>]+>", "", value)
+        value = "\n".join(line.rstrip() for line in value.splitlines()).strip()
+        if value and not re.search(r"(?:log ?in|sign in).{0,40}facebook", value, re.I):
+            return value
+    return ""
+
+def fetch_post_caption(site, url):
+    cookie = cookie_for(site)
+    commands = [
+        [YTDLP, "--no-warnings", "--no-progress", "--skip-download", "--dump-single-json"]
+        + ytdlp_http_args(site),
+        [GALLERYDL, "--dump-json", "-o", "user-agent=" + UA],
+    ]
+    if cookie:
+        for command in commands:
+            command += ["--cookies", cookie]
+    for command in commands:
+        try:
+            result = subprocess.run(command + [url], capture_output=True, text=True, timeout=90)
+            if result.returncode and not result.stdout.strip():
+                continue
+            raw = result.stdout.strip()
+            candidates = []
+            try:
+                candidates.append(json.loads(raw))
+            except Exception:
+                for line in raw.splitlines():
+                    try: candidates.append(json.loads(line))
+                    except Exception: continue
+            for info in candidates:
+                caption = caption_from_metadata(info)
+                if caption:
+                    return caption
+        except Exception as e:
+            logging.info("metadados da publicação indisponíveis via %s: %s", command[0], type(e).__name__)
+    try:
+        response = requests.get(url, headers={"User-Agent": UA}, timeout=20)
+        response.raise_for_status()
+        tags = re.findall(r"<meta\b[^>]*>", response.text, re.I)
+        meta = {}
+        for tag in tags:
+            attrs = dict((m.group(1).lower(), htmlmod.unescape(m.group(3)))
+                         for m in re.finditer(r"""([:\w-]+)\s*=\s*(["'])(.*?)\2""", tag, re.I))
+            name = (attrs.get("property") or attrs.get("name") or "").lower()
+            if name in ("og:description", "twitter:description", "description", "og:title", "twitter:title"):
+                meta.setdefault(name, attrs.get("content", ""))
+        for key in ("og:description", "twitter:description", "description", "og:title", "twitter:title"):
+            caption = caption_from_metadata({"description": meta.get(key, "")})
+            if caption:
+                return caption
+    except Exception as e:
+        logging.info("metadados da publicação indisponíveis via página: %s", type(e).__name__)
+    return ""
+
+def send_post_caption(chat_id, caption, reply_to):
+    prefix = "📝 Texto da publicação:\n"
+    remaining = caption
+    while remaining:
+        limit = 4000 - len(prefix)
+        if len(remaining) > limit:
+            split_at = remaining.rfind(" ", 0, limit)
+            if split_at < limit // 2: split_at = limit
+            part, remaining = remaining[:split_at].strip(), remaining[split_at:].strip()
+        else:
+            part, remaining = remaining, ""
+        bot.send_message(chat_id, prefix + part, reply_to_message_id=reply_to,
+                         allow_sending_without_reply=True)
+        prefix = ""
+
 def run_gallerydl(site, url, d):
     cmd = [GALLERYDL, "--no-part", "-D", d, "-o", "user-agent=" + UA]
     c = cookie_for(site)
@@ -329,7 +408,7 @@ def fetch_with_subs(url):
         files = media_files(d)
         if files:
             subs = []
-            if s == "ytdlp" and any(f.lower().endswith(VIDEO_EXT) for f in files):
+            if any(f.lower().endswith(VIDEO_EXT) for f in files):
                 try: subs = fetch_subs(site, url, d)
                 except Exception as e: logging.warning(f"legendas: falha ignorada: {e}")
             return site, files, subs
@@ -443,7 +522,7 @@ def meuid(m):
 HELP = ("Olá! Me mande um link que eu baixo na melhor qualidade e te envio aqui:\n"
         "• Instagram: reels, vídeos, fotos, carrosséis, stories e destaques\n"
         "• X (Twitter): vídeos e fotos\n• YouTube: vídeos\n• Pinterest: fotos e vídeos\n"
-        "• TikTok: vídeos\n• Kwai: vídeos\n• Facebook: vídeos\n\nQuando o vídeo tiver legenda (português ou inglês), envio o arquivo junto.\nStories e destaques do Instagram precisam de cookies de login configurados.")
+        "• TikTok: vídeos\n• Kwai: vídeos\n• Facebook: vídeos\n\nQuando houver texto na publicação, envio junto com a mídia. Se o vídeo tiver legenda disponível, também envio o arquivo de legenda.\nStories e destaques do Instagram precisam de cookies de login configurados.")
 
 def recheck(uid, chat_id):
     try:
@@ -523,10 +602,14 @@ def handle(m):
         notify = lambda t: bot.edit_message_text(t, m.chat.id, msg.message_id)
         files = []
         try:
-            _, files, subs = fetch_with_subs(url)
+            site, files, subs = fetch_with_subs(url)
+            post_caption = fetch_post_caption(site, url)
             notify(f"📤 Enviando {len(files)} arquivo(s)...")
             items, warns = prepare(files, notify)
             if items: send_items(m.chat.id, items, m.message_id)
+            if post_caption:
+                try: send_post_caption(m.chat.id, post_caption, m.message_id)
+                except Exception as e: logging.warning(f"texto da publicação não enviado: {e}")
             for lang, f in subs:
                 try:
                     def sub(f=f, lang=lang):
