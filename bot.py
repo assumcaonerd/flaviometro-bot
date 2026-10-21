@@ -258,7 +258,7 @@ def caption_from_metadata(info):
         value = re.sub(r"<br\s*/?>", "\n", value, flags=re.I)
         value = re.sub(r"<[^>]+>", "", value)
         value = "\n".join(line.rstrip() for line in value.splitlines()).strip()
-        if value and not re.search(r"(?:log ?in|sign in).{0,40}facebook", value, re.I):
+        if value and not re.search(r"(?:facebook.{0,40}(?:log ?in|sign in)|(?:log ?in|sign in).{0,40}facebook)", value, re.I):
             return value
     return ""
 
