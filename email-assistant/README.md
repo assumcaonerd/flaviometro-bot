@@ -7,11 +7,12 @@ Worker independente para monitorar a caixa Gmail do titular, resumir mensagens n
 - `GMAIL_USER`: endereço Gmail monitorado.
 - `GMAIL_APP_PASSWORD`: senha de app do Google, guardada como variável secreta.
 - `TELEGRAM_BOT_TOKEN`: token atual do bot privado, guardado como variável secreta.
-- `TELEGRAM_CHAT_ID`: identificador da conversa privada do proprietário.
 - `OPENAI_API_KEY`: chave da OpenAI API, guardada como variável secreta.
 - `OPENAI_MODEL`: modelo habilitado para Responses API. Padrão: `gpt-4.1-mini`.
 
 Variáveis opcionais:
+
+- `TELEGRAM_CHAT_ID`: substitui o destino privado padrão do proprietário.
 
 - `POLL_SECONDS`: intervalo de leitura, padrão 30 segundos.
 - `IMAP_HOST`: padrão `imap.gmail.com`.
