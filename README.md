@@ -1,36 +1,81 @@
 # Flaviômetro Bot
 
-Bot de Telegram para baixar mídia de publicações. Produção no serviço
-`flaviometro-bot` do Railway, com origem na branch `main` deste repositório.
+Bot de Telegram (t.me/Flaviometro_bot) que baixa vídeos, fotos e o texto de publicações de
+Instagram, X, YouTube, TikTok, Kwai, Pinterest e Facebook e entrega tudo no Telegram.
 
-## Texto e legendas
+Produção: serviço `flaviometro-bot` no Railway (projeto `flaviometro-bot`, ambiente `production`),
+com deploy automático a partir da branch `main` deste repositório.
 
-O bot envia primeiro o vídeo ou a imagem. Em seguida, envia o texto da publicação
-em mensagens separadas, pronto para copiar, quando a plataforma o disponibiliza.
-Textos longos são divididos sem perder conteúdo. Os metadados são reaproveitados
-do download por yt-dlp, gallery-dl ou Instaloader. Se necessário, há uma consulta
-adicional aos extratores e aos metadados da página.
+## Como funciona
 
-Para vídeos, o bot também procura arquivos de legendas em português e inglês,
-quando disponíveis. Falhas nessa busca não impedem a entrega da mídia.
-Conteúdo privado, restrito ou sujeito a login pode continuar indisponível.
+1. O usuário manda um link (conversa privada, canal oficial ou grupo de comentários do canal).
+2. Na conversa privada, o bot confere se a pessoa está inscrita no canal @flaviometro.
+3. O link é baixado por yt-dlp, gallery-dl ou Instaloader, com alternativas automáticas.
+4. Todo vídeo é convertido, se necessário, para MP4 H.264 + AAC com `faststart`,
+   formato aceito pelo app Fotos do iPhone. Vídeos acima de 49 MB são comprimidos.
+5. O bot envia a mídia, depois o texto da publicação (pronto para copiar) e as legendas, quando existem.
 
-## Execução
+Downloads simultâneos são limitados por `MAX_JOBS`. Quem chega quando todos estão ocupados
+recebe o aviso "na fila" e é atendido em seguida.
 
-- `TELEGRAM_BOT_TOKEN`: segredo obrigatório, configurado somente no Railway.
-- `DATA_DIR`: diretório opcional, padrão `/tmp/flaviobot`.
-- Manter uma única réplica, pois o bot usa long polling.
-- O Dockerfile instala Python, Bun e ffmpeg, além das dependências de requirements.txt.
-- Cookies e ajustes locais em `/tmp` são temporários e não sobrevivem a uma substituição do contêiner.
+## Configuração (variáveis no Railway)
 
-## Validação
+| Variável | Obrigatória | Função |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | sim | Token do @BotFather |
+| `OWNER_ID` | sim | ID numérico do dono (comandos administrativos) |
+| `DATA_DIR` | sim | `/data/flaviobot` (volume persistente montado em `/data`) |
+| `CHANNEL_ID`, `CHANNEL_INVITE` | não | Sobrescrevem o canal de `channel.json` |
+| `OPEN_CHATS` | não | IDs extras de grupos com uso livre, separados por vírgula |
+| `MAX_JOBS` | não | Downloads simultâneos (padrão 3) |
+| `WORKERS` | não | Threads de atendimento do Telegram (padrão 8) |
+| `ALERT_AFTER` | não | Falhas seguidas de uma rede antes de avisar o dono (padrão 3) |
+| `SELFTEST_URLS` | não | JSON que sobrescreve `selftest_urls.json` |
 
-`python -m unittest discover -s tests -v`
+Configurações do serviço no Railway (definidas no painel/API, não em arquivo):
+política de reinício **Always**, 1 réplica, healthcheck `/health` com 180 s, Dockerfile na raiz,
+volume `flaviometro-bot-volume` montado em `/data`.
 
-Os testes verificam extração de texto, caracteres e emojis, repetição de envio,
-reaproveitamento de metadados e entrega da mídia antes das consultas adicionais.
-Usam respostas simuladas e não enviam mensagens reais nem acessam redes sociais.
+**Nunca rode duas cópias com o mesmo token** (long polling). Para testes locais, crie outro bot no @BotFather.
 
-Após cada publicação, confirmar o commit em produção, o estado `SUCCESS`, uma
-réplica online e o log `Telegram conectado; polling ativo`. O log de inicialização
-inclui o commit informado pelo Railway.
+## Comandos
+
+| Comando | Quem | Função |
+|---|---|---|
+| `/start`, `/help` | todos | Instruções |
+| `/meuid` | todos | Mostra o ID do Telegram |
+| `/entrei` | todos | Confere a inscrição no canal |
+| `/canal [@canal ou ID] [convite]` | dono | Mostra ou troca o canal obrigatório |
+| `/status` | dono | Versão, tempo no ar, fila, versões dos extratores, falhas por rede |
+| `/teste [links...]` | dono | Teste real: baixa e entrega no Telegram um link de cada plataforma |
+
+## Monitoramento e recuperação
+
+- `/health` responde 200 só quando o bot está conectado ao Telegram. O Railway só aprova um deploy assim.
+- O watchdog reinicia o processo apenas se a chamada ao Telegram travar por mais de 120 s.
+  Instabilidades do Telegram (502, timeouts) não derrubam mais o bot.
+- Token inválido (401), webhook ativo e conflito com outra instância (409) são tratados e explicados no log.
+- O dono recebe mensagem quando o bot volta ao ar e quando uma rede falha `ALERT_AFTER` vezes seguidas.
+- O token nunca aparece nos logs (filtro de redação).
+
+## Manutenção
+
+- **Redes sociais mudam com frequência.** Quando uma plataforma parar, quase sempre a solução é atualizar
+  yt-dlp ou gallery-dl. O Dependabot abre um PR toda segunda-feira com as novas versões; o CI roda os testes
+  e o build Docker. Aprovar e fazer merge publica no Railway.
+- Depois de cada deploy: mandar `/teste` ao bot e conferir que as 7 plataformas retornam ✅.
+- Cookies (Instagram stories, conteúdo restrito): colocar `instagram.txt`, `facebook.txt` etc. em
+  `/data/flaviobot/cookies/` no volume.
+
+## Testes
+
+```
+python -m unittest discover -s tests -v      # 22 testes, sem rede (exceto conversão ffmpeg local)
+python tools/selftest_local.py               # downloads reais, sem Telegram
+```
+
+No Telegram, o teste de aceitação é o comando `/teste`.
+
+## Histórico
+
+Ver `CHANGELOG.md`.

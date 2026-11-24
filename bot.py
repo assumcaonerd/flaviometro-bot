@@ -12,6 +12,19 @@ if not TOKEN:
     # Sem token não há como funcionar; mensagem clara no log em vez de KeyError.
     logging.critical("TELEGRAM_BOT_TOKEN não configurado no ambiente. Configure a variável no Railway.")
     raise SystemExit(2)
+class RedactToken(logging.Filter):
+    # Erros de rede do requests trazem a URL da API, que contém o token. Nunca grava o token no log.
+    RX = re.compile(r"bot\d+:[A-Za-z0-9_-]{20,}")
+    def filter(self, record):
+        msg = record.getMessage()
+        if record.exc_info and record.exc_info[1] is not None:
+            import traceback
+            msg = f"{msg}\n{''.join(traceback.format_exception(*record.exc_info))}"
+            record.exc_info = None; record.exc_text = None
+        record.msg = self.RX.sub("bot<TOKEN>", msg.replace(TOKEN, "<TOKEN>")); record.args = ()
+        return True
+
+for _h in logging.getLogger().handlers: _h.addFilter(RedactToken())
 # Segredos são fornecidos apenas pelo ambiente da hospedagem.
 WORKERS = max(2, int(os.environ.get("WORKERS", "8")))
 bot = telebot.TeleBot(TOKEN, threaded=True, num_threads=WORKERS)
@@ -551,6 +564,9 @@ def fetch_with_subs(url, include_subs=True):
     if site == "instagram" and (not cookie_for("instagram") or LOGIN_RX.search(log)):
         raise FetchError("O Instagram exige login para esse conteúdo. 🔐 É preciso colocar os cookies de uma conta logada "
                          "(arquivo instagram.txt) no computador do bot. Stories e destaques sempre precisam disso.", log)
+    if site == "facebook" and re.search(r"No video found|404 Not Found", log):
+        raise FetchError("Não encontrei vídeo nesse link do Facebook. Ele pode ter sido apagado, ser privado "
+                         "ou só aparecer para quem está logado.", log)
     if site == "facebook" and re.search(r"facebook\.com/login|log ?in (?:required|to)|sign in|use --cookies", log, re.I):
         raise FetchError("O Facebook redirecionou o link para a tela de login. Não consegui acessar esse vídeo pelo bot.", log)
     if cookie_for(site) is None and re.search(r"log ?in (?:required|to)|sign in|requires? (?:login|auth)|age.restrict|use --cookies", log, re.I):
@@ -665,7 +681,7 @@ def retry(fn, desc, tries=3):
             logging.info(f"enviando {desc} (tentativa {n})")
             r = fn(); logging.info(f"enviado {desc}"); return r
         except Exception as e:
-            logging.warning(f"falha ao enviar {desc}: {e}")
+            logger.warning("falha ao enviar %s: %s", desc, e)
             if n == tries: raise
             time.sleep(3 * n)
 
