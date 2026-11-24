@@ -4,3 +4,6 @@ downloads/
 *.log
 __pycache__/
 .git/
+.venv/
+tests/
+tools/

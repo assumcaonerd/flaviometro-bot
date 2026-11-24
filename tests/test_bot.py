@@ -2,6 +2,8 @@
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -65,8 +67,9 @@ class CaptionTests(unittest.TestCase):
 
     def test_login_page_is_not_sent_as_caption(self):
         failure = types.SimpleNamespace(returncode=1, stdout="")
-        response = Mock(text='<meta property="og:description" content="Entre no Facebook para continuar"><meta property="og:title" content="Facebook">')
-        with patch.object(app.subprocess, "run", return_value=failure), patch.object(app.requests, "get", return_value=response):
+        response = Mock(text='<meta property="og:description" content="Entre no Facebook para continuar"><meta property="og:title" content="Facebook">',
+                        is_redirect=False, status_code=200)
+        with patch.object(app.subprocess, "run", return_value=failure), patch.object(app.requests, "get", return_value=response),                 patch.object(app, "is_safe_url", return_value=True):
             self.assertEqual(app.fetch_post_caption("facebook", "https://example.com"), "")
 
     def test_long_unicode_caption_is_complete_and_within_limit(self):
@@ -123,6 +126,81 @@ class CaptionTests(unittest.TestCase):
                 self.assertEqual(events, ["media", "caption", "subs"] if extension == ".mp4" else ["media", "caption"])
                 self.assertFalse(fetch.call_args.kwargs["include_subs"])
                 self.assertFalse(folder.exists())
+
+
+class SecurityTests(unittest.TestCase):
+    def private_message(self, uid=999):
+        return types.SimpleNamespace(chat=types.SimpleNamespace(id=uid, type="private"),
+                                     from_user=types.SimpleNamespace(id=uid, username="x"),
+                                     message_id=1, text="oi", caption=None)
+
+    def test_first_user_never_becomes_owner(self):
+        receiver = Mock()
+        with patch.object(app, "OWNER_ID", None), patch.object(app, "bot", receiver):
+            self.assertFalse(app.authorized(self.private_message()))
+            self.assertIsNone(app.load_acl()["owner"])
+        self.assertFalse(Path(app.ACL).exists() and json.loads(Path(app.ACL).read_text()).get("owner") == 999)
+
+    def test_owner_from_configuration(self):
+        with patch.object(app, "OWNER_ID", 42):
+            self.assertTrue(app.is_owner(42))
+            self.assertFalse(app.is_owner(43))
+            self.assertTrue(app.authorized(self.private_message(42)))
+
+    def test_unknown_channel_is_not_served(self):
+        msg = types.SimpleNamespace(chat=types.SimpleNamespace(id=-100999, type="channel", title="Outro"),
+                                    from_user=None, message_id=1, text="https://x.com/a/status/1", caption=None)
+        with patch.object(app, "bot", Mock()):
+            self.assertFalse(app.authorized(msg))
+
+    def test_official_channel_is_served(self):
+        cid = app.load_chan()["id"]
+        msg = types.SimpleNamespace(chat=types.SimpleNamespace(id=cid, type="channel", title="Flaviometro"),
+                                    from_user=None, message_id=1, text="https://x.com/a/status/1", caption=None)
+        with patch.object(app, "bot", Mock()):
+            self.assertTrue(app.authorized(msg))
+
+    def test_internal_addresses_are_blocked(self):
+        for url in ("http://127.0.0.1/", "http://169.254.169.254/latest/meta-data", "http://10.0.0.5/",
+                    "file:///etc/passwd", "http://[::1]/", "gopher://example.com/"):
+            with self.subTest(url=url):
+                self.assertFalse(app.is_safe_url(url))
+
+    def test_detect_requires_http(self):
+        self.assertIsNone(app.detect("file://instagram.com/p/x"))
+        self.assertEqual(app.detect("https://www.facebook.com/watch?v=1"), "facebook")
+        self.assertEqual(app.detect("https://web.facebook.com/reel/1"), "facebook")
+
+
+class IphoneTests(unittest.TestCase):
+    def test_compatibility_rules(self):
+        good = {"format": "mov,mp4,m4a", "vcodec": "h264", "pix_fmt": "yuv420p", "acodec": "aac", "width": 720, "height": 1280}
+        self.assertTrue(app.ios_compatible(good, "a.mp4"))
+        for change in ({"vcodec": "vp9"}, {"vcodec": "av1"}, {"acodec": "opus"}, {"pix_fmt": "yuv444p"}, {"width": 721}):
+            with self.subTest(change=change):
+                self.assertFalse(app.ios_compatible(dict(good, **change), "a.mp4"))
+        self.assertFalse(app.ios_compatible(good, "a.webm"))
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg ausente")
+    def test_webm_is_converted_to_iphone_mp4(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "v.webm")
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=321x241:rate=25:duration=2",
+                            "-f", "lavfi", "-i", "sine=duration=2", "-c:v", "libvpx-vp9", "-c:a", "libopus", src], check=True)
+            out = app.normalize_video(src)
+            info = app.probe(out)
+            self.assertTrue(app.ios_compatible(info, out), info)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg ausente")
+    def test_compatible_mp4_is_kept_without_reencoding(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "v.mp4")
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=1",
+                            "-f", "lavfi", "-i", "sine=duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", src], check=True)
+            with patch.object(app, "_encode") as encode:
+                out = app.normalize_video(src)
+            encode.assert_not_called()
+            self.assertTrue(app.ios_compatible(app.probe(out), out))
 
 
 def tearDownModule():

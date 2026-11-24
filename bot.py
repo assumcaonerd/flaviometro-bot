@@ -1,11 +1,21 @@
-import os, re, glob, json, shutil, subprocess, time, uuid, logging, html as htmlmod
+import os, re, glob, json, shutil, subprocess, time, uuid, logging, threading, socket, ipaddress, html as htmlmod
+from urllib.parse import urlparse, urljoin
 import requests
 import telebot
 from telebot.types import InputMediaPhoto, InputMediaVideo
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("flaviobot")
+
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+if not TOKEN:
+    # Sem token não há como funcionar; mensagem clara no log em vez de KeyError.
+    logging.critical("TELEGRAM_BOT_TOKEN não configurado no ambiente. Configure a variável no Railway.")
+    raise SystemExit(2)
 # Segredos são fornecidos apenas pelo ambiente da hospedagem.
-bot = telebot.TeleBot(os.environ["TELEGRAM_BOT_TOKEN"])
+WORKERS = max(2, int(os.environ.get("WORKERS", "8")))
+bot = telebot.TeleBot(TOKEN, threaded=True, num_threads=WORKERS)
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE = os.environ.get("DATA_DIR", "/tmp/flaviobot")
 os.makedirs(BASE, exist_ok=True)
 YTDLP = shutil.which("yt-dlp") or "yt-dlp"
@@ -18,7 +28,32 @@ os.makedirs(COOKIES, exist_ok=True)
 for name in ("allowed.json", "open_chats.json", "channel.json"):
     dst = os.path.join(BASE, name)
     if not os.path.exists(dst):
-        shutil.copyfile(os.path.join(os.path.dirname(__file__), name), dst)
+        shutil.copyfile(os.path.join(APP_DIR, name), dst)
+
+def _env_int(name):
+    v = os.environ.get(name, "").strip()
+    return int(v) if v.lstrip("-").isdigit() else None
+
+# Dono definido por variável de ambiente ou pelo allowed.json do repositório.
+# Nunca é registrado automaticamente a partir de quem mandar a primeira mensagem.
+def _repo_json(name, default):
+    try:
+        with open(os.path.join(APP_DIR, name), encoding="utf-8") as fh: return json.load(fh)
+    except Exception: return default
+
+OWNER_ID = _env_int("OWNER_ID") or _repo_json("allowed.json", {}).get("owner")
+
+# Limpa downloads antigos deixados por reinícios anteriores.
+for _old in glob.glob(os.path.join(OUT, "*", "*")):
+    try:
+        if time.time() - os.path.getmtime(_old) > 3600: shutil.rmtree(_old, ignore_errors=True)
+    except OSError: pass
+
+MAX_JOBS = max(1, int(os.environ.get("MAX_JOBS", "3")))
+JOBS = threading.BoundedSemaphore(MAX_JOBS)
+STARTED = time.time()
+STATS = {"ok": {}, "fail": {}, "streak": {}, "last_error": {}}
+STATS_LOCK = threading.Lock()
 
 LIMIT = 49 * 1024 * 1024
 PHOTO_LIMIT = 10 * 1024 * 1024
@@ -39,49 +74,76 @@ SHORT_HOSTS = ("fb.watch", "pin.it", "kw.ai", "k.kwai.com", "s.kwai.app", "v.kua
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 
 ACL = os.path.join(BASE, "allowed.json")
+FILE_LOCK = threading.Lock()
+
+def _read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as fh: return json.load(fh)
+    except Exception: return default
+
+def _write_json(path, data):
+    # Escrita atômica: um reinício no meio da gravação não corrompe a configuração.
+    with FILE_LOCK:
+        tmp = f"{path}.{uuid.uuid4().hex[:6]}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh: json.dump(data, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
 
 def load_acl():
-    try: return json.load(open(ACL))
-    except Exception: return {"owner": None, "allowed": []}
+    data = _read_json(ACL, {})
+    allowed = set(data.get("allowed", [])) | set(_repo_json("allowed.json", {}).get("allowed", []))
+    if OWNER_ID: allowed.add(OWNER_ID)
+    return {"owner": OWNER_ID, "allowed": sorted(allowed)}
 
 OPEN = os.path.join(BASE, "open_chats.json")
 
 def load_open():
-    try: return set(json.load(open(OPEN)))
-    except Exception: return set()
+    ids = set(_read_json(OPEN, [])) | set(_repo_json("open_chats.json", []))
+    extra = os.environ.get("OPEN_CHATS", "")
+    ids |= {int(x) for x in re.findall(r"-?\d+", extra)}
+    c = load_chan()
+    if c.get("id"): ids.add(c["id"])
+    return ids
 
 def register_channel(chat):
-    ids = load_open(); new = {chat.id}
+    # Só o canal oficial (e o grupo de comentários vinculado a ele) é registrado.
+    if chat.id != load_chan().get("id"): return
+    ids = set(_read_json(OPEN, [])); new = {chat.id}
     try:
         linked = getattr(bot.get_chat(chat.id), "linked_chat_id", None)
-        if linked: new.add(linked)
-    except Exception as e: logging.warning(f"get_chat falhou: {e}")
+        if isinstance(linked, int): new.add(linked)
+    except Exception as e: logger.warning("get_chat falhou: %s", type(e).__name__)
     if not new <= ids:
-        json.dump(sorted(ids | new), open(OPEN, "w"))
-        logging.info(f"canal aberto registrado: {chat.id} ({getattr(chat, 'title', '')}) + {new - {chat.id}}")
+        _write_json(OPEN, sorted(ids | new))
+        logger.info("canal aberto registrado: %s + %s", chat.id, new - {chat.id})
 
 def is_public(m):
-    return m.chat.type == "channel" or (m.chat.type in ("group", "supergroup") and m.chat.id in load_open())
+    return m.chat.type in ("channel", "group", "supergroup") and m.chat.id in load_open()
 
 CHAN = os.path.join(BASE, "channel.json")
 PENDING = {}
 
 def load_chan():
-    try: return json.load(open(CHAN))
-    except Exception: return {}
+    c = _read_json(CHAN, {}) or _repo_json("channel.json", {})
+    env_id = _env_int("CHANNEL_ID")
+    if env_id: c = dict(c, id=env_id)
+    if os.environ.get("CHANNEL_INVITE"): c = dict(c, invite=os.environ["CHANNEL_INVITE"])
+    return c
 
-def save_chan(c): json.dump(c, open(CHAN, "w"), indent=2, ensure_ascii=False)
+def save_chan(c): _write_json(CHAN, c)
 
-def set_channel(chat, invite=None):
+def set_channel(chat, invite=None, by_owner=False):
     c = load_chan()
-    if c.get("id") and c["id"] != chat.id and not invite: return
+    # Sem ação explícita do dono, o canal obrigatório não pode ser trocado.
+    if c.get("id") and c["id"] != chat.id and not by_owner: return
+    before = dict(c)
     c.update(id=chat.id, title=getattr(chat, "title", "") or c.get("title", ""))
     if invite: c["invite"] = invite
     elif getattr(chat, "username", None): c["invite"] = f"https://t.me/{chat.username}"
     elif not c.get("invite"):
         try: c["invite"] = bot.export_chat_invite_link(chat.id)
-        except Exception as e: logging.warning(f"sem link de convite: {e}")
-    save_chan(c); logging.info(f"canal obrigatório: {c}")
+        except Exception as e: logger.warning("sem link de convite: %s", type(e).__name__)
+    if c != before:
+        save_chan(c); logger.info("canal obrigatório: %s", c)
 
 class MembershipUnavailable(Exception):
     pass
@@ -117,52 +179,81 @@ def is_owner(uid): return uid == load_acl().get("owner")
 
 def authorized(m):
     if m.chat.type == "channel":
-        register_channel(m.chat); set_channel(m.chat); return True
+        register_channel(m.chat)
+        return is_public(m)
     if is_public(m): return True
     if m.from_user is None or m.chat.type != "private": return False
     uid = m.from_user.id
-    if load_acl().get("owner") is not None and not is_owner(uid):
-        try:
-            ok = in_channel(uid)
-        except MembershipUnavailable:
-            bot.reply_to(m, MEMBERSHIP_ERROR)
-            return False
-        if ok: return True
-        if ok is None:
-            bot.reply_to(m, "O bot ainda está sendo configurado. Tente de novo daqui a pouco. 🙏"); return False
-        urls = URL_RE.findall(m.text or m.caption or "")
-        logging.info(f"fora do canal: {uid} (@{m.from_user.username}) pediu {urls or m.text!r}; pedindo para entrar")
-        if urls: PENDING[uid] = m
-        ask_join(m); return False
     acl = load_acl()
     if acl.get("owner") is None:
-        acl = {"owner": uid, "allowed": [uid]}
-        json.dump(acl, open(ACL, "w"), indent=2)
-        logging.info(f"Dono registrado: {uid} (@{m.from_user.username})")
-        bot.send_message(m.chat.id, "🔒 Você foi registrado como dono deste bot. Só você (e quem você liberar) pode usá-lo.")
-        return True
-    if uid == acl["owner"] or uid in acl.get("allowed", []): return True
-    logging.info(f"Acesso negado: {uid} (@{m.from_user.username})")
-    bot.reply_to(m, "Desculpe, este bot está restrito no momento e só atende o dono. 🙏")
-    return False
+        # Configuração ausente: ninguém vira dono por acidente. O bot fica fechado.
+        logger.error("OWNER_ID não configurado; acesso privado bloqueado para %s", uid)
+        bot.reply_to(m, "O bot ainda está sendo configurado. Tente de novo daqui a pouco. 🙏")
+        return False
+    if uid in acl.get("allowed", []): return True
+    try:
+        ok = in_channel(uid)
+    except MembershipUnavailable:
+        bot.reply_to(m, MEMBERSHIP_ERROR)
+        return False
+    if ok: return True
+    if ok is None:
+        bot.reply_to(m, "O bot ainda está sendo configurado. Tente de novo daqui a pouco. 🙏"); return False
+    urls = URL_RE.findall(m.text or m.caption or "")
+    logger.info("fora do canal: %s; pedindo para entrar", uid)
+    if urls:
+        PENDING[uid] = m
+        if len(PENDING) > 5000: PENDING.pop(next(iter(PENDING)))
+    ask_join(m); return False
 
 def host_of(url):
-    return re.sub(r"^www\.|^m\.|^mobile\.", "", requests.utils.urlparse(url).netloc.lower().split(":")[0])
+    return re.sub(r"^www\.|^m\.|^mobile\.|^web\.", "", urlparse(url).netloc.lower().split("@")[-1].split(":")[0])
 
 def detect(url):
+    if urlparse(url).scheme not in ("http", "https"): return None
     h = host_of(url)
     for site, (_, rx) in SITES.items():
         if re.search(rx, h): return site
     return None
 
+def is_safe_url(url):
+    # Bloqueia endereços internos (SSRF): só aceita http(s) para IPs públicos.
+    p = urlparse(url)
+    if p.scheme not in ("http", "https") or not p.hostname: return False
+    try:
+        infos = socket.getaddrinfo(p.hostname, p.port or (443 if p.scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+    except Exception:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global: return False
+    return bool(infos)
+
+def safe_get(url, max_redirects=8, **kw):
+    # requests.get que valida cada redirecionamento antes de segui-lo.
+    for _ in range(max_redirects + 1):
+        if not is_safe_url(url): raise FetchError("Endereço bloqueado por segurança.")
+        r = requests.get(url, allow_redirects=False, **kw)
+        if r.is_redirect or r.status_code in (301, 302, 303, 307, 308):
+            loc = r.headers.get("location")
+            r.close()
+            if not loc: break
+            url = urljoin(url, loc); continue
+        return r
+    raise FetchError("Redirecionamentos demais nesse link.")
+
 def resolve_short(url):
     if host_of(url) in SHORT_HOSTS:
         try:
-            r = requests.get(url, headers={"User-Agent": UA}, allow_redirects=True, timeout=20)
-            return r.url
+            with safe_get(url, headers={"User-Agent": UA}, timeout=20, stream=True) as r:
+                return r.url
         except Exception as e:
-            logging.warning(f"falha ao resolver {url}: {e}")
+            logger.warning("falha ao resolver link curto de %s: %s", host_of(url), type(e).__name__)
     return url
+
+def clean_for_log(url):
+    p = urlparse(url)
+    return f"{p.netloc}{p.path}"[:120]
 
 def describe(site, url):
     name = SITES[site][0]; u = url.lower()
@@ -193,7 +284,7 @@ YT_ARGS = ["--no-playlist", "--js-runtimes", "bun", "--extractor-args", "youtube
 
 def ytdlp_http_args(site):
     # Facebook pode bloquear a extração quando a requisição não imita um navegador.
-    return ["--impersonate", "chrome-99"] if site == "facebook" else ["--user-agent", UA]
+    return ["--impersonate", "chrome"] if site == "facebook" else ["--user-agent", UA]
 
 def ytdlp_base(site, d):
     cmd = [YTDLP, "--no-warnings", "--no-progress", "-o", f"{d}/{OUT_TMPL}"] + ytdlp_http_args(site)
@@ -323,7 +414,7 @@ def fetch_post_caption(site, url, directory=None):
         except Exception as e:
             logging.info("metadados da publicação indisponíveis via %s: %s", command[0], type(e).__name__)
     try:
-        response = requests.get(url, headers={"User-Agent": UA}, timeout=20)
+        response = safe_get(url, headers={"User-Agent": UA}, timeout=20)
         response.raise_for_status()
         tags = re.findall(r"<meta\b[^>]*>", response.text, re.I)
         meta = {}
@@ -389,7 +480,8 @@ def run_instaloader(site, url, d):
     return ""
 
 def kwai_fallback(url, d):
-    h = requests.get(url, headers={"User-Agent": UA, "Accept-Language": "pt-BR,pt;q=0.9"}, timeout=30).text
+    with safe_get(url, headers={"User-Agent": UA, "Accept-Language": "pt-BR,pt;q=0.9"}, timeout=30) as resp:
+        h = resp.text
     pid = re.search(r"/video/(\d+)", url) or re.search(r'og:url"[^>]*content="[^"]*/video/(\d+)', h)
     pid = pid.group(1) if pid else None
     cand = []
@@ -407,13 +499,13 @@ def kwai_fallback(url, d):
     for v in dict.fromkeys(htmlmod.unescape(c) for c in cand):
         try:
             out = f"{d}/kwai_{pid or uuid.uuid4().hex[:8]}.mp4"
-            with requests.get(v, headers={"User-Agent": UA, "Referer": "https://www.kwai.com/"}, stream=True, timeout=60) as r:
+            with safe_get(v, headers={"User-Agent": UA, "Referer": "https://www.kwai.com/"}, stream=True, timeout=60) as r:
                 r.raise_for_status()
                 with open(out, "wb") as fh:
                     for chunk in r.iter_content(1 << 16): fh.write(chunk)
             if os.path.getsize(out) > 10000: return
         except Exception as e:
-            logging.warning(f"kwai: falha em {v[:80]}: {e}")
+            logger.warning("kwai: falha em %s: %s", clean_for_log(v), type(e).__name__)
     raise FetchError("Achei o vídeo do Kwai, mas o download falhou.")
 
 LOGIN_RX = re.compile(r"login|log in|cookies|rate.?limit|401|403|private|checkpoint|authenticat|not available|requires", re.I)
@@ -454,7 +546,7 @@ def fetch_with_subs(url, include_subs=True):
                 try: subs = fetch_subs(site, url, d)
                 except Exception as e: logging.warning(f"legendas: falha ignorada: {e}")
             return site, files, subs
-    logging.warning(f"falha {url}: {log[-1500:]}")
+    logger.warning("falha %s: %s", clean_for_log(url), log[-1500:])
     shutil.rmtree(d, ignore_errors=True)
     if site == "instagram" and (not cookie_for("instagram") or LOGIN_RX.search(log)):
         raise FetchError("O Instagram exige login para esse conteúdo. 🔐 É preciso colocar os cookies de uma conta logada "
@@ -465,14 +557,66 @@ def fetch_with_subs(url, include_subs=True):
         raise FetchError(f"O {SITES[site][0]} pediu login para esse conteúdo. Ele pode ser privado ou restrito por idade.", log)
     raise FetchError("Não consegui baixar. O link pode não ter mídia, ser privado ou ter sido removido.", log)
 
-def shrink(path):
-    dur = float(subprocess.run(["ffprobe","-v","error","-show_entries","format=duration","-of","csv=p=0",path],capture_output=True,text=True).stdout or 0)
+def probe(path):
+    try:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                              "format=duration,format_name:stream=codec_type,codec_name,pix_fmt,width,height",
+                              "-of", "json", path], capture_output=True, text=True, timeout=60).stdout
+        data = json.loads(out or "{}")
+    except Exception:
+        return {}
+    streams = data.get("streams", [])
+    v = next((s for s in streams if s.get("codec_type") == "video"), {})
+    a = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    try: dur = float(data.get("format", {}).get("duration") or 0)
+    except ValueError: dur = 0
+    return {"vcodec": v.get("codec_name"), "pix_fmt": v.get("pix_fmt"), "width": v.get("width") or 0,
+            "height": v.get("height") or 0, "acodec": a.get("codec_name"), "duration": dur,
+            "format": data.get("format", {}).get("format_name", "")}
+
+def ios_compatible(info, path):
+    # O app Fotos do iPhone aceita com segurança: MP4, H.264 4:2:0 de 8 bits, áudio AAC (ou sem áudio).
+    return (path.lower().endswith(".mp4") and "mp4" in info.get("format", "")
+            and info.get("vcodec") == "h264" and info.get("pix_fmt") in ("yuv420p", "yuvj420p")
+            and info.get("acodec") in (None, "aac")
+            and info.get("width", 0) % 2 == 0 and info.get("height", 0) % 2 == 0)
+
+def _encode(path, out, max_h, kbps=None):
+    vf = f"scale=-2:'trunc(min({max_h},ih)/2)*2',format=yuv420p"
+    rate = ["-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.3)}k", "-bufsize", f"{kbps * 2}k"] if kbps else ["-crf", "23"]
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-vf", vf,
+           "-c:v", "libx264", "-profile:v", "high", "-level:v", "4.1", "-preset", "veryfast", *rate,
+           "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "44100", "-movflags", "+faststart", out]
+    subprocess.run(cmd, capture_output=True, timeout=1800)
+    return out if os.path.exists(out) and os.path.getsize(out) > 0 else None
+
+def normalize_video(path):
+    """Devolve um MP4 compatível com iPhone e abaixo do limite do Telegram, ou None."""
+    info = probe(path)
+    base = path.rsplit(".", 1)[0]
+    size = os.path.getsize(path)
+    if info and ios_compatible(info, path) and size <= LIMIT:
+        out = base + "_ios.mp4"
+        # Só reorganiza o arquivo (moov no início), sem perda de qualidade.
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path, "-map", "0", "-c", "copy",
+                            "-movflags", "+faststart", out], capture_output=True, timeout=300)
+        return out if r.returncode == 0 and os.path.exists(out) else path
+    out = base + "_ios.mp4"
+    if size <= LIMIT:
+        res = _encode(path, out, 1080)
+        if res and os.path.getsize(res) <= LIMIT: return res
+    dur = info.get("duration") or 0
     if not dur: return None
-    kbps = int((45 * 8 * 1024) / dur) - 128
-    if kbps < 150: return None
-    out = path.rsplit(".",1)[0] + "_tg.mp4"
-    subprocess.run(["ffmpeg","-y","-i",path,"-vf","scale=-2:'min(720,ih)'","-c:v","libx264","-b:v",f"{kbps}k","-preset","veryfast","-c:a","aac","-b:a","128k",out],capture_output=True,timeout=1800)
-    return out if os.path.exists(out) and os.path.getsize(out) < LIMIT else None
+    for max_h in (720, 480):
+        kbps = int((44 * 8 * 1024) / dur) - 128
+        if kbps < 120: return None
+        res = _encode(path, out, max_h, kbps)
+        if res and os.path.getsize(res) <= LIMIT: return res
+    return None
+
+def shrink(path):
+    # Mantido por compatibilidade: agora a compressão também normaliza para iPhone.
+    return normalize_video(path)
 
 def to_jpg(path):
     if path.lower().endswith((".jpg", ".jpeg", ".png")): return path
@@ -490,16 +634,15 @@ def prepare(files, notify):
         elif low.endswith(VIDEO_EXT):
             if size > LIMIT:
                 notify("📦 O vídeo passa de 50 MB, comprimindo para caber no Telegram...")
-                s = shrink(f)
-                if not s:
-                    warns.append(f"⚠️ O vídeo é grande demais para o Telegram mesmo comprimido. Ficou salvo no computador em {f}")
-                    continue
-                f = s
-            items.append(("video", f))
+            s = normalize_video(f)
+            if not s:
+                warns.append("⚠️ O vídeo é grande demais para o Telegram, mesmo comprimido. Tente um trecho menor.")
+                continue
+            items.append(("video", s))
         elif size <= LIMIT:
             items.append(("doc", f))
         else:
-            warns.append(f"⚠️ Arquivo grande demais para o Telegram. Ficou salvo em {f}")
+            warns.append("⚠️ Um dos arquivos é grande demais para o Telegram.")
     return items, warns
 
 from telebot import apihelper
@@ -606,7 +749,7 @@ def canal(m):
             bot.reply_to(m, "Link privado não dá pra ler direto. Faça uma postagem qualquer no canal (com o bot de admin) que eu reconheço ele sozinho."); return
         a = int(a) if a.lstrip("-").isdigit() else "@" + a.split("t.me/")[-1].lstrip("@").strip("/")
         chat = bot.get_chat(a)
-        set_channel(chat, invite=args[1] if len(args) > 1 else None)
+        set_channel(chat, invite=args[1] if len(args) > 1 else None, by_owner=True)
         bot.reply_to(m, f"✅ Canal obrigatório: {chat.title}")
     except Exception as e:
         bot.reply_to(m, f"Não consegui acessar esse canal: {e}")
@@ -621,66 +764,163 @@ def start(m):
     if not authorized(m): return
     bot.reply_to(m, HELP)
 
+def notify_owner(text):
+    if not OWNER_ID: return
+    try: bot.send_message(OWNER_ID, text, parse_mode=None, disable_web_page_preview=True)
+    except Exception as e: logger.warning("aviso ao dono falhou: %s", type(e).__name__)
+
+def record(site, ok, detail=""):
+    alert = None
+    with STATS_LOCK:
+        STATS["ok" if ok else "fail"][site] = STATS["ok" if ok else "fail"].get(site, 0) + 1
+        if ok:
+            STATS["streak"][site] = 0
+        else:
+            STATS["last_error"][site] = (time.strftime("%d/%m %H:%M"), detail[-300:])
+            STATS["streak"][site] = STATS["streak"].get(site, 0) + 1
+            if STATS["streak"][site] == ALERT_AFTER: alert = STATS["streak"][site]
+    if alert:
+        notify_owner(f"⚠️ Flaviômetro: {SITES[site][0]} falhou {alert} vezes seguidas.\n"
+                     f"Último erro: {detail[-300:] or 'sem detalhe'}\nUse /status para ver o resumo.")
+
+ALERT_AFTER = int(os.environ.get("ALERT_AFTER", "3"))
+
+def process_url(chat_id, reply_to, url, site):
+    """Baixa e entrega uma publicação. Devolve (sucesso, resumo)."""
+    msg = bot.send_message(chat_id, f"⏳ Baixando {describe(site, url)}...", reply_to_message_id=reply_to,
+                           allow_sending_without_reply=True)
+    def notify(t):
+        try: bot.edit_message_text(t, chat_id, msg.message_id)
+        except Exception: pass
+    if not JOBS.acquire(blocking=False):
+        notify("⏳ Muitos pedidos ao mesmo tempo. Seu link está na fila e já será baixado...")
+        JOBS.acquire()
+        notify(f"⏳ Baixando {describe(site, url)}...")
+    files = []
+    try:
+        site, files, subs = fetch_with_subs(url, include_subs=False)
+        notify(f"📤 Preparando e enviando {len(files)} arquivo(s)...")
+        items, warns = prepare(files, notify)
+        if items: send_items(chat_id, items, reply_to)
+        got_caption = False
+        if items:
+            notify("🔎 Buscando o texto da publicação...")
+            try:
+                post_caption = fetch_post_caption(site, url, job_directory(files))
+                if post_caption:
+                    send_post_caption(chat_id, post_caption, reply_to); got_caption = True
+                else: logger.info("texto da publicação indisponível (%s)", site)
+            except Exception as e: logger.warning("texto da publicação não enviado: %s", type(e).__name__)
+            if any(f.lower().endswith(VIDEO_EXT) for f in files):
+                notify("📝 Verificando legendas do vídeo...")
+                try: subs = fetch_subs(site, url, job_directory(files))
+                except Exception as e: logger.warning("legendas indisponíveis: %s", type(e).__name__)
+        for lang, f in subs:
+            try:
+                def sub(f=f, lang=lang):
+                    with open(f, "rb") as fh:
+                        return bot.send_document(chat_id, fh, caption=f"📝 Legenda ({lang})", timeout=120,
+                                                 reply_to_message_id=reply_to, allow_sending_without_reply=True)
+                retry(sub, os.path.basename(f))
+            except Exception as e: logger.warning("legenda não enviada: %s", type(e).__name__)
+        for w in warns: bot.send_message(chat_id, w)
+        try: bot.delete_message(chat_id, msg.message_id)
+        except Exception: pass
+        ok = bool(items)
+        record(site, ok, "" if ok else "; ".join(warns))
+        kinds = sorted({k for k, _ in items})
+        return ok, f"{len(items)} item(ns) {'/'.join(kinds)}, texto {'sim' if got_caption else 'não'}, legendas {len(subs)}"
+    except FetchError as e:
+        notify(f"❌ {e}")
+        record(site, False, getattr(e, "detail", "") or str(e))
+        return False, str(e)
+    except Exception as e:
+        logger.exception("erro ao processar %s", clean_for_log(url))
+        notify("❌ Erro ao processar o link. Tente de novo em instantes.")
+        record(site, False, f"{type(e).__name__}: {str(e)[:200]}")
+        return False, f"{type(e).__name__}: {str(e)[:200]}"
+    finally:
+        JOBS.release()
+        if files:
+            job_dir = job_directory(files)
+            if job_dir: shutil.rmtree(job_dir, ignore_errors=True)
+
 @bot.channel_post_handler(func=lambda m: (register_channel(m.chat), set_channel(m.chat), False)[-1] if not (m.text or m.caption) else True, content_types=["text","photo","video","document","audio","animation","voice","video_note","sticker","poll","location","contact"])
-@bot.message_handler(func=lambda m: bool(m.text or m.caption), content_types=["text","photo","video","document","audio","animation","voice","video_note","sticker","poll","location","contact"])
+@bot.message_handler(func=lambda m: bool(m.text or m.caption) and not (m.text or "").startswith("/"), content_types=["text","photo","video","document","audio","animation","voice","video_note","sticker","poll","location","contact"])
 def handle(m):
     if not authorized(m): return
     public = m.chat.type != "private"
     text = m.text or m.caption or ""
-    urls = [u for u in URL_RE.findall(text)]
+    urls = list(dict.fromkeys(URL_RE.findall(text)))[:5]
+    resolved = [(u, detect(resolve_short(u))) for u in urls]
     if public:
-        urls = [u for u in urls if detect(resolve_short(u))]
-        if not urls: return
-    if not urls:
-        bot.reply_to(m, "Não encontrei nenhum link na sua mensagem. Mande um link do Instagram, X, YouTube, Pinterest, TikTok ou Kwai.")
+        resolved = [(u, s) for u, s in resolved if s]
+        if not resolved: return
+    if not resolved:
+        bot.reply_to(m, "Não encontrei nenhum link na sua mensagem. Mande um link do Instagram, X, YouTube, Pinterest, TikTok, Kwai ou Facebook.")
         return
-    for url in urls:
+    for url, site in resolved:
+        if not site:
+            bot.reply_to(m, "Esse link não é de um site suportado.\nSuporto Instagram, X, YouTube, Pinterest, TikTok, Kwai e Facebook.")
+            continue
+        logger.info("pedido [%s %s] de %s: %s (%s)", m.chat.type, m.chat.id,
+                    m.from_user.id if m.from_user else "-", clean_for_log(url), site)
+        process_url(m.chat.id, m.message_id, url, site)
+
+VERSION = (os.environ.get("RAILWAY_GIT_COMMIT_SHA") or "local")[:7]
+
+def tool_version(cmd):
+    try: return subprocess.run([cmd, "--version"], capture_output=True, text=True, timeout=20).stdout.strip().splitlines()[0]
+    except Exception: return "?"
+
+@bot.message_handler(commands=["status"])
+def status(m):
+    if m.chat.type != "private" or not m.from_user or not is_owner(m.from_user.id): return
+    up = int(time.time() - STARTED)
+    lines = [f"🤖 Flaviômetro Bot, versão {VERSION}",
+             f"No ar há {up // 3600}h{(up % 3600) // 60:02d}min",
+             f"Último contato com o Telegram: há {int(time.time() - LAST_POLL[0])}s",
+             f"Downloads em andamento: {MAX_JOBS - JOBS._value}/{MAX_JOBS}",
+             f"yt-dlp {tool_version(YTDLP)} | gallery-dl {tool_version(GALLERYDL)}",
+             f"Dados persistentes em {BASE}", ""]
+    with STATS_LOCK:
+        for site, (name, _) in SITES.items():
+            ok, fail = STATS["ok"].get(site, 0), STATS["fail"].get(site, 0)
+            if ok or fail:
+                line = f"{name}: {ok} ok, {fail} falha(s)"
+                if site in STATS["last_error"] and STATS["streak"].get(site):
+                    line += f" (última falha {STATS['last_error'][site][0]})"
+                lines.append(line)
+    if len(lines) == 7: lines.append("Nenhum download desde o último reinício.")
+    bot.reply_to(m, "\n".join(lines), parse_mode=None)
+
+def selftest_urls():
+    data = _repo_json("selftest_urls.json", {})
+    env = os.environ.get("SELFTEST_URLS", "")
+    if env: data.update(json.loads(env))
+    return {k: v for k, v in data.items() if isinstance(v, str) and v.startswith("http")}
+
+@bot.message_handler(commands=["teste"])
+def teste(m):
+    # Teste real de ponta a ponta: baixa e entrega no Telegram um link de cada plataforma.
+    if m.chat.type != "private" or not m.from_user or not is_owner(m.from_user.id): return
+    args = (m.text or "").split()[1:]
+    targets = {detect(resolve_short(a)) or a: a for a in args} if args else selftest_urls()
+    if not targets:
+        bot.reply_to(m, "Nenhum link de teste configurado. Use /teste <link1> <link2> ..."); return
+    bot.reply_to(m, f"🧪 Iniciando teste real com {len(targets)} link(s)...")
+    report = []
+    for name, url in targets.items():
         site = detect(resolve_short(url))
         if not site:
-            bot.reply_to(m, f"Esse link não é de um site suportado: {url}\nSuporto Instagram, X, YouTube, Pinterest, TikTok, Kwai e Facebook.")
-            continue
-        logging.info(f"pedido de {m.from_user.id if m.from_user else m.chat.title} [{m.chat.type} {m.chat.id}]: {url} ({site})")
-        msg = bot.reply_to(m, f"⏳ Baixando {describe(site, url)}...")
-        notify = lambda t: bot.edit_message_text(t, m.chat.id, msg.message_id)
-        files = []
-        try:
-            site, files, subs = fetch_with_subs(url, include_subs=False)
-            notify(f"📤 Enviando {len(files)} arquivo(s)...")
-            items, warns = prepare(files, notify)
-            if items: send_items(m.chat.id, items, m.message_id)
-            if items:
-                notify("🔎 Buscando o texto da publicação...")
-                try:
-                    post_caption = fetch_post_caption(site, url, job_directory(files))
-                    if post_caption: send_post_caption(m.chat.id, post_caption, m.message_id)
-                    else: logging.info("texto da publicação indisponível (%s)", site)
-                except Exception as e: logging.warning("texto da publicação não enviado: %s", type(e).__name__)
-                if any(f.lower().endswith(VIDEO_EXT) for f in files):
-                    notify("📝 Verificando legendas do vídeo...")
-                    try: subs = fetch_subs(site, url, job_directory(files))
-                    except Exception as e: logging.warning("legendas indisponíveis: %s", type(e).__name__)
-            for lang, f in subs:
-                try:
-                    def sub(f=f, lang=lang):
-                        with open(f, "rb") as fh:
-                            return bot.send_document(m.chat.id, fh, caption=f"📝 Legenda ({lang})", timeout=120,
-                                                     reply_to_message_id=m.message_id, allow_sending_without_reply=True)
-                    retry(sub, os.path.basename(f))
-                except Exception as e: logging.warning(f"legenda não enviada: {e}")
-            for w in warns: bot.send_message(m.chat.id, w)
-            bot.delete_message(m.chat.id, msg.message_id)
-        except FetchError as e:
-            notify(f"❌ {e}")
-        except Exception as e:
-            logging.exception("erro")
-            try: notify(f"❌ Erro ao processar o link. Detalhe: {str(e)[:300]}")
-            except Exception: pass
-        finally:
-            if files:
-                job_dir = job_directory(files)
-                if job_dir: shutil.rmtree(job_dir, ignore_errors=True)
+            report.append(f"❌ {name}: link não reconhecido"); continue
+        t0 = time.time()
+        ok, detail = process_url(m.chat.id, m.message_id, url, site)
+        report.append(f"{'✅' if ok else '❌'} {SITES[site][0]} ({int(time.time() - t0)}s): {detail[:200]}")
+    bot.send_message(m.chat.id, "🧪 Resultado do teste:\n" + "\n".join(report), parse_mode=None)
 
 LAST_POLL = [time.time()]
+TG_OK = [False]
 _orig_get_updates = apihelper.get_updates
 def _get_updates_hb(*a, **k):
     r = _orig_get_updates(*a, **k)
@@ -689,40 +929,112 @@ def _get_updates_hb(*a, **k):
 apihelper.get_updates = _get_updates_hb
 
 def watchdog():
-    import threading
+    # Só reinicia se a chamada ao Telegram travar de fato (não retornar nem com erro).
     def loop():
         while True:
             time.sleep(10)
             idle = time.time() - LAST_POLL[0]
-            if idle > 60:
-                logging.warning(f"polling travado há {int(idle)}s, reiniciando o bot")
+            if idle > 120:
+                logger.error("polling travado há %ss, reiniciando o processo", int(idle))
                 os._exit(1)
-    threading.Thread(target=loop, daemon=True).start()
+    threading.Thread(target=loop, daemon=True, name="watchdog").start()
 
-if __name__ == "__main__":
-    watchdog()
+def health_server():
+    # Endpoint /health para o healthcheck do Railway: 200 só quando o Telegram responde.
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            healthy = TG_OK[0] and time.time() - LAST_POLL[0] < 90
+            body = json.dumps({"ok": healthy, "version": VERSION,
+                               "last_poll_s": int(time.time() - LAST_POLL[0])}).encode()
+            self.send_response(200 if healthy else 503)
+            self.send_header("Content-Type", "application/json"); self.end_headers(); self.wfile.write(body)
+        def log_message(self, *a): pass
+    port = int(os.environ.get("PORT", "8080"))
+    try:
+        srv = ThreadingHTTPServer(("0.0.0.0", port), H)
+        threading.Thread(target=srv.serve_forever, daemon=True, name="health").start()
+        logger.info("healthcheck em :%s/health", port)
+    except OSError as e:
+        logger.warning("healthcheck indisponível: %s", e)
+
+def startup_checks():
+    # Valida o token e remove webhook antigo (webhook ativo impede o long polling).
     while True:
         try:
-            logging.info("Bot iniciado; versão %s", os.environ.get("RAILWAY_GIT_COMMIT_SHA", "local"))
-            offset = None
-            polling_logged = False
-            while True:
-                try:
-                    ups = bot.get_updates(offset=offset, timeout=20, long_polling_timeout=20, allowed_updates=["message", "channel_post", "callback_query", "my_chat_member"])
-                    LAST_POLL[0] = time.time()
-                    if not polling_logged:
-                        logging.info("Telegram conectado; polling ativo")
-                        polling_logged = True
-                except Exception as e:
-                    logging.warning(f"getUpdates falhou: {e}"); time.sleep(3); continue
-                for u in ups or []:
-                    c = (u.channel_post or u.message or getattr(u, "my_chat_member", None))
-                    c = getattr(c, "chat", None)
-                    if c is not None and c.type != "private": logging.info(f"update de {c.type} {c.id} ({c.title})")
-                if ups:
-                    offset = ups[-1].update_id + 1
-                    bot.process_new_updates(ups)
+            me = bot.get_me()
+            logger.info("Token válido: @%s", me.username)
+            break
+        except Exception as e:
+            code = getattr(e, "error_code", None)
+            if code == 401:
+                logger.critical("TELEGRAM_BOT_TOKEN inválido ou revogado (401). Gere um novo no @BotFather.")
+                LAST_POLL[0] = time.time(); time.sleep(300); continue
+            logger.warning("Telegram indisponível no início: %s", e)
+            LAST_POLL[0] = time.time(); time.sleep(10)
+    try:
+        info = bot.get_webhook_info()
+        if getattr(info, "url", ""):
+            logger.warning("webhook ativo encontrado; removendo para usar long polling")
+            bot.delete_webhook(drop_pending_updates=False)
+    except Exception as e:
+        logger.warning("não consegui verificar webhook: %s", type(e).__name__)
+    if not OWNER_ID: logger.error("OWNER_ID não configurado: conversas privadas ficarão bloqueadas.")
+    for tool in ("ffmpeg", "ffprobe", "bun"):
+        if not shutil.which(tool): logger.error("ferramenta ausente no ambiente: %s", tool)
+    logger.info("yt-dlp %s, gallery-dl %s", tool_version(YTDLP), tool_version(GALLERYDL))
+
+def announce_start():
+    # Avisa o dono quando o bot volta ao ar (no máximo uma vez a cada 30 min).
+    stamp = os.path.join(BASE, "last_start")
+    try: last = os.path.getmtime(stamp)
+    except OSError: last = 0
+    if time.time() - last > 1800:
+        notify_owner(f"✅ Flaviômetro Bot no ar (versão {VERSION}).")
+    try:
+        with open(stamp, "w") as fh: fh.write(str(time.time()))
+    except OSError: pass
+
+def poll_forever():
+    offset = None
+    conflicts = 0
+    while True:
+        try:
+            ups = bot.get_updates(offset=offset, timeout=20, long_polling_timeout=20,
+                                  allowed_updates=["message", "channel_post", "callback_query", "my_chat_member"])
+            LAST_POLL[0] = time.time()
+            if not TG_OK[0]:
+                logger.info("Telegram conectado; polling ativo")
+            TG_OK[0] = True; conflicts = 0
+        except Exception as e:
+            LAST_POLL[0] = time.time()
+            code = getattr(e, "error_code", None)
+            if code == 409:
+                # Outra instância usando o mesmo token (ou troca de deploy em andamento).
+                conflicts += 1
+                TG_OK[0] = True
+                if conflicts in (1, 30): logger.warning("409: outra instância está usando este token")
+                time.sleep(5); continue
+            if code == 401:
+                TG_OK[0] = False
+                logger.critical("token inválido (401) durante o polling"); time.sleep(60); continue
+            TG_OK[0] = False
+            logger.warning("getUpdates falhou: %s", type(e).__name__); time.sleep(3); continue
+        if ups:
+            offset = ups[-1].update_id + 1
+            try: bot.process_new_updates(ups)
+            except Exception: logger.exception("falha ao despachar updates")
+
+if __name__ == "__main__":
+    logger.info("Bot iniciando; versão %s", VERSION)
+    health_server()
+    watchdog()
+    startup_checks()
+    announce_start()
+    while True:
+        try:
+            poll_forever()
         except Exception:
-            logging.exception("polling caiu, reiniciando")
+            logger.exception("polling caiu, reiniciando")
             time.sleep(5)
 

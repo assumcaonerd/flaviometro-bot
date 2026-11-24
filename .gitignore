@@ -3,3 +3,4 @@ cookies/
 downloads/
 *.log
 __pycache__/
+.venv/
