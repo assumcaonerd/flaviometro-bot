@@ -31,6 +31,8 @@ recebe o aviso "na fila" e é atendido em seguida.
 | `WORKERS` | não | Threads de atendimento do Telegram (padrão 8) |
 | `ALERT_AFTER` | não | Falhas seguidas de uma rede antes de avisar o dono (padrão 3) |
 | `SELFTEST_URLS` | não | JSON que sobrescreve `selftest_urls.json` |
+| `SELFTEST_ON_START` | não | `1` = teste real automático após cada deploy, entregue ao dono e registrado no log |
+| `SELFTEST_EVERY_HOURS` | não | Repete o teste automático a cada N horas (padrão 0, desligado) |
 
 Configurações do serviço no Railway (definidas no painel/API, não em arquivo):
 política de reinício **Always**, 1 réplica, healthcheck `/health` com 180 s, Dockerfile na raiz,

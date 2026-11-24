@@ -925,15 +925,44 @@ def teste(m):
     if not targets:
         bot.reply_to(m, "Nenhum link de teste configurado. Use /teste <link1> <link2> ..."); return
     bot.reply_to(m, f"🧪 Iniciando teste real com {len(targets)} link(s)...")
-    report = []
+    run_selftest(m.chat.id, targets, m.message_id)
+
+def run_selftest(chat_id, targets, reply_to=None):
+    report, passed = [], 0
     for name, url in targets.items():
         site = detect(resolve_short(url))
         if not site:
             report.append(f"❌ {name}: link não reconhecido"); continue
         t0 = time.time()
-        ok, detail = process_url(m.chat.id, m.message_id, url, site)
-        report.append(f"{'✅' if ok else '❌'} {SITES[site][0]} ({int(time.time() - t0)}s): {detail[:200]}")
-    bot.send_message(m.chat.id, "🧪 Resultado do teste:\n" + "\n".join(report), parse_mode=None)
+        ok, detail = process_url(chat_id, reply_to, url, site)
+        passed += ok
+        line = f"{'✅' if ok else '❌'} {SITES[site][0]} ({int(time.time() - t0)}s): {detail[:200]}"
+        logger.info("selftest %s", line)
+        report.append(line)
+    summary = f"🧪 Resultado do teste ({passed}/{len(targets)}):\n" + "\n".join(report)
+    logger.info("selftest concluído: %s/%s", passed, len(targets))
+    try: bot.send_message(chat_id, summary, parse_mode=None)
+    except Exception as e: logger.warning("resumo do teste não enviado: %s", type(e).__name__)
+    return passed, len(targets)
+
+def selftest_scheduler():
+    # Teste automático: após cada deploy (SELFTEST_ON_START=1) e a cada SELFTEST_EVERY_HOURS horas.
+    # O resultado é entregue na conversa do dono e registrado no log.
+    every = float(os.environ.get("SELFTEST_EVERY_HOURS", "0") or 0)
+    on_start = os.environ.get("SELFTEST_ON_START", "") == "1"
+    if not OWNER_ID or not (on_start or every): return
+    def loop():
+        for _ in range(60):
+            if TG_OK[0]: break
+            time.sleep(5)
+        if on_start:
+            try: run_selftest(OWNER_ID, selftest_urls())
+            except Exception: logger.exception("selftest falhou")
+        while every:
+            time.sleep(every * 3600)
+            try: run_selftest(OWNER_ID, selftest_urls())
+            except Exception: logger.exception("selftest falhou")
+    threading.Thread(target=loop, daemon=True, name="selftest").start()
 
 LAST_POLL = [time.time()]
 TG_OK = [False]
@@ -1047,6 +1076,7 @@ if __name__ == "__main__":
     watchdog()
     startup_checks()
     announce_start()
+    selftest_scheduler()
     while True:
         try:
             poll_forever()
