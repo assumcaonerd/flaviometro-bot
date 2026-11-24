@@ -9,7 +9,7 @@ com deploy automático a partir da branch `main` deste repositório.
 ## Como funciona
 
 1. O usuário manda um link (conversa privada, canal oficial ou grupo de comentários do canal).
-2. Na conversa privada, o bot confere se a pessoa está inscrita no canal @flaviometro.
+2. Na conversa privada, o bot confere se a pessoa está inscrita no canal oficial do Capitão Assumção (@depcapitaoassumcao).
 3. O link é baixado por yt-dlp, gallery-dl ou Instaloader, com alternativas automáticas.
 4. Todo vídeo é convertido, se necessário, para MP4 H.264 + AAC com `faststart`,
    formato aceito pelo app Fotos do iPhone. Vídeos acima de 49 MB são comprimidos.

@@ -174,19 +174,18 @@ def in_channel(uid):
     return member.status in ("member", "administrator", "creator") or (
         member.status == "restricted" and bool(getattr(member, "is_member", False)))
 
-JOIN_TEXT = ("A campanha do Flávio Bolsonaro criou um bot no Telegram para facilitar o download de conteúdos pró-Flávio Bolsonaro. "
-    "Agora você poderá baixar vídeos e fotos e republicar nas suas redes, ajudando na eleição do nosso próximo presidente Flávio Bolsonaro. "
-    "Seja rápido. Estamos correndo contra o relógio.\n\n"
-    "O bot baixa vídeos e fotos de X, Instagram, YouTube, TikTok, Pinterest, Kwai e Facebook.\n\n"
-    "Para ter acesso ao serviço, entre no canal do Flaviômetro. Lá você acompanha a causa e recebe mais materiais.\n\n"
-    "Depois de entrar, toque em “Já entrei” e o download será liberado. Você só faz isso uma vez e poderá baixar quantas vezes quiser.")
+JOIN_TEXT = ("📲 <b>Baixe vídeos e fotos das redes sociais de forma rápida, fácil e gratuita!</b>\n\n"
+    "Este bot foi criado para facilitar o download de vídeos e fotos, permitindo que você salve e compartilhe seus conteúdos favoritos.\n\n"
+    "Para liberar o acesso gratuito ao bot, basta seguir o canal oficial do Capitão Assumção no Telegram. Você só precisa fazer isso uma única vez!\n\n"
+    "👉 <b>Siga o canal agora:</b> https://t.me/depcapitaoassumcao\n\n"
+    "✅ Depois, retorne ao bot, clique em <b>“Já entrei”</b> e aproveite todas as funcionalidades!")
 
 def ask_join(m):
     from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
     c = load_chan(); kb = InlineKeyboardMarkup()
     if c.get("invite"): kb.add(InlineKeyboardButton("📢 Entrar no canal", url=c["invite"]))
     kb.add(InlineKeyboardButton("✅ Já entrei", callback_data="entrei"))
-    bot.send_message(m.chat.id, JOIN_TEXT, reply_markup=kb)
+    bot.send_message(m.chat.id, JOIN_TEXT, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
 def is_owner(uid): return uid == load_acl().get("owner")
 
