@@ -176,7 +176,7 @@ def in_channel(uid):
 
 JOIN_TEXT = ("A campanha do Flávio Bolsonaro criou um bot no Telegram para facilitar o download de conteúdos pró-Flávio Bolsonaro. "
     "Agora você poderá baixar vídeos e fotos e republicar nas suas redes, ajudando na eleição do nosso próximo presidente Flávio Bolsonaro. "
-    "Seja rápido. Estamos correndo contra o relógio. Temos poucos dias até domingo, 25.\n\n"
+    "Seja rápido. Estamos correndo contra o relógio.\n\n"
     "O bot baixa vídeos e fotos de X, Instagram, YouTube, TikTok, Pinterest, Kwai e Facebook.\n\n"
     "Para ter acesso ao serviço, entre no canal do Flaviômetro. Lá você acompanha a causa e recebe mais materiais.\n\n"
     "Depois de entrar, toque em “Já entrei” e o download será liberado. Você só faz isso uma vez e poderá baixar quantas vezes quiser.")
