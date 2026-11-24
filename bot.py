@@ -649,16 +649,18 @@ def prepare(files, notify):
             items.append(("doc" if os.path.getsize(j) > PHOTO_LIMIT else "photo", j))
         elif low.endswith(VIDEO_EXT):
             if size > LIMIT:
-                notify("📦 O vídeo passa de 50 MB, comprimindo para caber no Telegram...")
+                notify("📦 O vídeo passa de 50 MB, o limite que o Telegram permite para bots. "
+                       "Estou comprimindo para caber, então a qualidade pode cair um pouco...")
             s = normalize_video(f)
             if not s:
-                warns.append("⚠️ O vídeo é grande demais para o Telegram, mesmo comprimido. Tente um trecho menor.")
+                warns.append("⚠️ Este vídeo é longo demais: mesmo comprimido, passa de 50 MB, o limite que o Telegram "
+                             "permite para bots. Não consigo enviá-lo por aqui.")
                 continue
             items.append(("video", s))
         elif size <= LIMIT:
             items.append(("doc", f))
         else:
-            warns.append("⚠️ Um dos arquivos é grande demais para o Telegram.")
+            warns.append("⚠️ Um dos arquivos passa de 50 MB, o limite que o Telegram permite para bots, e não pôde ser enviado.")
     return items, warns
 
 from telebot import apihelper
@@ -723,7 +725,9 @@ def meuid(m):
 HELP = ("Olá! Me mande um link que eu baixo na melhor qualidade e te envio aqui:\n"
         "• Instagram: reels, vídeos, fotos, carrosséis, stories e destaques\n"
         "• X (Twitter): vídeos e fotos\n• YouTube: vídeos\n• Pinterest: fotos e vídeos\n"
-        "• TikTok: vídeos\n• Kwai: vídeos\n• Facebook: vídeos\n\nQuando houver texto na publicação, envio junto com a mídia. Se o vídeo tiver legenda disponível, também envio o arquivo de legenda.\nStories e destaques do Instagram precisam de cookies de login configurados.")
+        "• TikTok: vídeos\n• Kwai: vídeos\n• Facebook: vídeos\n\nQuando houver texto na publicação, envio junto com a mídia. Se o vídeo tiver legenda disponível, também envio o arquivo de legenda.\nStories e destaques do Instagram precisam de cookies de login configurados.\n\n"
+        "📦 O Telegram só permite que bots enviem arquivos de até 50 MB. Vídeos maiores são comprimidos automaticamente "
+        "(a qualidade pode cair um pouco). Vídeos muito longos, como lives inteiras, podem não caber nem comprimidos.")
 
 def recheck(uid, chat_id):
     try:
