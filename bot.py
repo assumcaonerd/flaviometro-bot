@@ -305,8 +305,49 @@ def ytdlp_base(site, d):
     if c: cmd += ["--cookies", c]
     return cmd
 
+def download_instagram_photos(directory):
+    # O yt-dlp identifica fotos do Instagram pelos metadados, sem formatos de vídeo.
+    extensions = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+    for path in sorted(glob.glob(os.path.join(directory, "*.info.json"))):
+        partial = path + ".part"
+        try:
+            with open(path, encoding="utf-8") as source:
+                info = json.load(source)
+            if (info.get("extractor_key") != "Instagram" or info.get("_type") == "playlist"
+                    or info.get("formats") != [] or info.get("duration") is not None
+                    or info.get("_has_drm")):
+                continue
+            url = info.get("thumbnail") or ""
+            host = urlparse(url).hostname or ""
+            if not host.endswith((".cdninstagram.com", ".fbcdn.net")):
+                continue
+            with safe_get(url, headers={"User-Agent": UA, "Referer": "https://www.instagram.com/"},
+                          stream=True, timeout=20) as response:
+                response.raise_for_status()
+                mime = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
+                extension = extensions.get(mime)
+                if extension is None:
+                    continue
+                size = 0
+                with open(partial, "wb") as target:
+                    for chunk in response.iter_content(65536):
+                        size += len(chunk)
+                        if size > PHOTO_LIMIT:
+                            break
+                        target.write(chunk)
+                if 0 < size <= PHOTO_LIMIT:
+                    os.replace(partial, path[:-len(".info.json")] + extension)
+        except (OSError, ValueError, requests.RequestException, FetchError) as error:
+            logger.info("foto do Instagram indisponível: %s", type(error).__name__)
+        finally:
+            if os.path.isfile(partial):
+                os.remove(partial)
+
+
 def run_ytdlp(site, url, d):
-    cmd = [YTDLP, "--no-warnings", "--no-progress", "-o", f"{d}/{OUT_TMPL}",
+    instagram_post = site == "instagram" and urlparse(url).path.startswith("/p/")
+    output = "%(autonumber)05d_%(id).60B.%(ext)s" if instagram_post else OUT_TMPL
+    cmd = [YTDLP, "--no-warnings", "--no-progress", "-o", f"{d}/{output}",
            "--merge-output-format", "mp4", "--write-info-json", "--no-playlist"] + ytdlp_http_args(site)
     if site == "youtube":
         cmd += YT_ARGS + ["-S", "res:1080,fps,vcodec:h264,acodec:m4a",
@@ -316,7 +357,11 @@ def run_ytdlp(site, url, d):
         cmd += ["-f", "bv*+ba/b", "-S", "vcodec:h264,res"]
     c = cookie_for(site)
     if c: cmd += ["--cookies", c]
+    if instagram_post:
+        cmd += ["--ignore-no-formats-error"]
     r = subprocess.run(cmd + [url], capture_output=True, text=True, timeout=1200)
+    if instagram_post:
+        download_instagram_photos(d)
     return r.stdout + r.stderr
 
 SUB_MANUAL = "pt.*,en.*,por.*,eng.*"
@@ -520,7 +565,9 @@ def kwai_fallback(url, d):
             logger.warning("kwai: falha em %s: %s", clean_for_log(v), type(e).__name__)
     raise FetchError("Achei o vídeo do Kwai, mas o download falhou.")
 
-LOGIN_RX = re.compile(r"login|log in|cookies|rate.?limit|401|403|private|checkpoint|authenticat|not available|requires", re.I)
+INSTAGRAM_LOGIN_RX = re.compile(
+    r"redirected to (?:the )?login page|login required|requires? (?:a )?log(?:in|ged.in)|"
+    r"only available for registered users|restricted video|private (?:account|post)", re.I)
 
 def fetch(url):
     site, files, _ = fetch_with_subs(url)
@@ -560,9 +607,13 @@ def fetch_with_subs(url, include_subs=True):
             return site, files, subs
     logger.warning("falha %s: %s", clean_for_log(url), log[-1500:])
     shutil.rmtree(d, ignore_errors=True)
-    if site == "instagram" and (not cookie_for("instagram") or LOGIN_RX.search(log)):
-        raise FetchError("O Instagram exige login para esse conteúdo. 🔐 É preciso colocar os cookies de uma conta logada "
-                         "(arquivo instagram.txt) no computador do bot. Stories e destaques sempre precisam disso.", log)
+    if site == "instagram":
+        path = urlparse(url).path
+        if path.startswith(("/stories/", "/s/")) and not cookie_for(site):
+            raise FetchError("Para acessar esse Story ou destaque, o bot precisa de uma sessão do Instagram configurada.", log)
+        if INSTAGRAM_LOGIN_RX.search(log):
+            raise FetchError("O Instagram restringiu o acesso a esse link. Confira se a publicação está pública e tente novamente.", log)
+        raise FetchError("Não consegui baixar a mídia desse link do Instagram. Confira se a publicação ainda está disponível.", log)
     if site == "facebook" and re.search(r"No video found|404 Not Found", log):
         raise FetchError("Não encontrei vídeo nesse link do Facebook. Ele pode ter sido apagado, ser privado "
                          "ou só aparecer para quem está logado.", log)
@@ -724,7 +775,7 @@ def meuid(m):
 HELP = ("Olá! Me mande um link que eu baixo na melhor qualidade e te envio aqui:\n"
         "• Instagram: reels, vídeos, fotos, carrosséis, stories e destaques\n"
         "• X (Twitter): vídeos e fotos\n• YouTube: vídeos\n• Pinterest: fotos e vídeos\n"
-        "• TikTok: vídeos\n• Kwai: vídeos\n• Facebook: vídeos\n\nQuando houver texto na publicação, envio junto com a mídia. Se o vídeo tiver legenda disponível, também envio o arquivo de legenda.\nStories e destaques do Instagram precisam de cookies de login configurados.\n\n"
+        "• TikTok: vídeos\n• Kwai: vídeos\n• Facebook: vídeos\n\nQuando houver texto na publicação, envio junto com a mídia. Se o vídeo tiver legenda disponível, também envio o arquivo de legenda.\nO acesso a stories e destaques depende de uma sessão do Instagram configurada no bot.\n\n"
         "📦 O Telegram só permite que bots enviem arquivos de até 50 MB. Vídeos maiores são comprimidos automaticamente "
         "(a qualidade pode cair um pouco). Vídeos muito longos, como lives inteiras, podem não caber nem comprimidos.")
 
