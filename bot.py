@@ -1,8 +1,10 @@
 import os, re, glob, json, shutil, subprocess, time, uuid, logging, threading, socket, ipaddress, html as htmlmod
 from urllib.parse import urlparse, urljoin
+from tempfile import TemporaryDirectory
+
 import requests
 import telebot
-from telebot.types import InputMediaPhoto, InputMediaVideo
+from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("flaviobot")
@@ -70,6 +72,12 @@ STATS_LOCK = threading.Lock()
 
 LIMIT = 49 * 1024 * 1024
 PHOTO_LIMIT = 10 * 1024 * 1024
+AUDIO_DIR = os.path.join(BASE, "audio")
+AUDIO_TTL = 30 * 60
+AUDIO_CACHE_LIMIT = 512 * 1024 * 1024
+AUDIO_LOCK = threading.Lock()
+AUDIO_ACTIVE = set()
+os.makedirs(AUDIO_DIR, exist_ok=True)
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36"
 VIDEO_EXT = (".mp4", ".mov", ".webm", ".mkv", ".m4v")
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic", ".avif")
@@ -768,6 +776,135 @@ def send_items(chat_id, items, reply_to):
                 return bot.send_document(chat_id, fh, timeout=300, reply_to_message_id=reply_to, allow_sending_without_reply=True)
         retry(doc, os.path.basename(f))
 
+def prune_audio_cache(reserve=0):
+    """Chamado com AUDIO_LOCK adquirido."""
+    now = time.time()
+    entries = []
+    total = 0
+    for entry in os.scandir(AUDIO_DIR):
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        created = entry.stat().st_mtime
+        if entry.name.startswith("work-"):
+            if now - created >= 2 * 3600:
+                shutil.rmtree(entry.path, ignore_errors=True)
+            continue
+        if now - created >= AUDIO_TTL:
+            shutil.rmtree(entry.path, ignore_errors=True)
+            continue
+        size = sum(f.stat().st_size for f in os.scandir(entry.path) if f.is_file())
+        entries.append((created, entry.path, size))
+        total += size
+    for _, directory, size in sorted(entries):
+        if total + reserve <= AUDIO_CACHE_LIMIT:
+            break
+        shutil.rmtree(directory)
+        total -= size
+
+
+def audio_cache_loop():
+    while True:
+        try:
+            with AUDIO_LOCK:
+                prune_audio_cache()
+        except OSError:
+            logger.exception("falha na limpeza do cache de áudio")
+        time.sleep(60)
+
+
+def offer_audio(chat_id, items, reply_to):
+    token = uuid.uuid4().hex
+    directory = os.path.join(AUDIO_DIR, f"{chat_id}_{token}")
+    try:
+        videos = [path for kind, path in items if kind == "video" and probe(path).get("acodec")]
+        size = sum(os.path.getsize(path) for path in videos)
+        if not videos or size > AUDIO_CACHE_LIMIT:
+            return
+        with AUDIO_LOCK:
+            prune_audio_cache(reserve=size)
+            os.mkdir(directory)
+            for index, path in enumerate(videos, 1):
+                os.link(path, os.path.join(directory, f"{index:03d}.mp4"))
+        markup = InlineKeyboardMarkup()
+        markup.add(InlineKeyboardButton("🎵 Baixar áudio", callback_data=f"audio:{token}"))
+        bot.send_message(chat_id, "🎵 Áudio em MP3 disponível por até 30 minutos.", reply_markup=markup,
+                         reply_to_message_id=reply_to, allow_sending_without_reply=True)
+    except Exception as error:
+        with AUDIO_LOCK:
+            shutil.rmtree(directory, ignore_errors=True)
+        logger.warning("opção de áudio indisponível: %s", type(error).__name__)
+
+
+def encode_audio(video, output):
+    duration = probe(video).get("duration", 0)
+    bitrate = min(128, int((LIMIT - 1024 * 1024) * 8 / (duration * 1000))) if duration > 0 else 128
+    if bitrate < 32:
+        return False
+    result = subprocess.run(
+        ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", video, "-map", "0:a:0", "-vn",
+         "-map_metadata", "-1", "-c:a", "libmp3lame", "-b:a", f"{bitrate}k", output],
+        capture_output=True, timeout=300)
+    return result.returncode == 0 and os.path.isfile(output) and 0 < os.path.getsize(output) <= LIMIT
+
+
+@bot.callback_query_handler(func=lambda c: bool(re.fullmatch(r"audio:[a-f0-9]{32}", c.data or "")))
+def audio_callback(c):
+    if not c.message:
+        bot.answer_callback_query(c.id, "Áudio indisponível.", show_alert=True)
+        return
+    chat_id = c.message.chat.id
+    directory = os.path.join(AUDIO_DIR, f"{chat_id}_{c.data[6:]}")
+    with AUDIO_LOCK:
+        already_active = directory in AUDIO_ACTIVE
+        AUDIO_ACTIVE.add(directory)
+    if already_active:
+        bot.answer_callback_query(c.id, "Este áudio já está sendo preparado.")
+        return
+    acquired = JOBS.acquire(blocking=False)
+    try:
+        if not acquired:
+            bot.answer_callback_query(c.id, "O bot está ocupado. Tente de novo em instantes.")
+            return
+        with TemporaryDirectory(prefix="work-", dir=AUDIO_DIR) as work:
+            videos = []
+            with AUDIO_LOCK:
+                if os.path.isdir(directory) and time.time() - os.path.getmtime(directory) < AUDIO_TTL:
+                    for path in sorted(glob.glob(os.path.join(directory, "*.mp4"))):
+                        saved = os.path.join(work, os.path.basename(path))
+                        os.link(path, saved)
+                        videos.append(saved)
+            if not videos:
+                bot.answer_callback_query(c.id, "Áudio expirado. Reenvie o link para gerar outra opção.", show_alert=True)
+                return
+            bot.answer_callback_query(c.id, "Preparando o áudio em MP3…")
+            failed = 0
+            for index, video in enumerate(videos, 1):
+                output = os.path.join(work, "audio.mp3" if len(videos) == 1 else f"audio-{index}.mp3")
+                try:
+                    if not encode_audio(video, output):
+                        failed += 1
+                        continue
+                    def send(output=output):
+                        with open(output, "rb") as audio:
+                            return bot.send_audio(chat_id, audio, timeout=300, reply_to_message_id=c.message.message_id,
+                                                  allow_sending_without_reply=True)
+                    retry(send, os.path.basename(output))
+                except Exception as error:
+                    failed += 1
+                    logger.warning("falha ao gerar ou enviar MP3: %s", type(error).__name__)
+                finally:
+                    if os.path.isfile(output):
+                        os.remove(output)
+            if failed:
+                bot.send_message(chat_id, f"⚠️ Não consegui gerar ou enviar {failed} áudio(s).",
+                                 reply_to_message_id=c.message.message_id, allow_sending_without_reply=True)
+    finally:
+        if acquired:
+            JOBS.release()
+        with AUDIO_LOCK:
+            AUDIO_ACTIVE.discard(directory)
+
+
 @bot.message_handler(commands=["meuid"])
 def meuid(m):
     bot.reply_to(m, f"Seu ID no Telegram é {m.from_user.id}")
@@ -775,7 +912,7 @@ def meuid(m):
 HELP = ("Olá! Me mande um link que eu baixo na melhor qualidade e te envio aqui:\n"
         "• Instagram: reels, vídeos, fotos, carrosséis, stories e destaques\n"
         "• X (Twitter): vídeos e fotos\n• YouTube: vídeos\n• Pinterest: fotos e vídeos\n"
-        "• TikTok: vídeos\n• Kwai: vídeos\n• Facebook: vídeos\n\nQuando houver texto na publicação, envio junto com a mídia. Se o vídeo tiver legenda disponível, também envio o arquivo de legenda.\nO acesso a stories e destaques depende de uma sessão do Instagram configurada no bot.\n\n"
+        "• TikTok: vídeos\n• Kwai: vídeos\n• Facebook: vídeos\n\nQuando houver texto na publicação, envio junto com a mídia. Se o vídeo tiver legenda disponível, também envio o arquivo de legenda.\nPara receber só o áudio em MP3, use o botão Baixar áudio após o envio do vídeo.\nO acesso a stories e destaques depende de uma sessão do Instagram configurada no bot.\n\n"
         "📦 O Telegram só permite que bots enviem arquivos de até 50 MB. Vídeos maiores são comprimidos automaticamente "
         "(a qualidade pode cair um pouco). Vídeos muito longos, como lives inteiras, podem não caber nem comprimidos.")
 
@@ -871,7 +1008,9 @@ def process_url(chat_id, reply_to, url, site):
         site, files, subs = fetch_with_subs(url, include_subs=False)
         notify(f"📤 Preparando e enviando {len(files)} arquivo(s)...")
         items, warns = prepare(files, notify)
-        if items: send_items(chat_id, items, reply_to)
+        if items:
+            send_items(chat_id, items, reply_to)
+            offer_audio(chat_id, items, reply_to)
         got_caption = False
         if items:
             notify("🔎 Buscando o texto da publicação...")
@@ -1131,6 +1270,7 @@ if __name__ == "__main__":
     startup_checks()
     announce_start()
     selftest_scheduler()
+    threading.Thread(target=audio_cache_loop, daemon=True, name="audio-cache").start()
     while True:
         try:
             poll_forever()
