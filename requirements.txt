@@ -4,6 +4,6 @@
 pyTelegramBotAPI==4.37.1
 requests==2.34.2
 yt-dlp[default,curl-cffi]==2026.11.23
-curl_cffi==0.17.0
+curl_cffi==0.17.1
 gallery-dl==1.32.21
 instaloader==4.16
