@@ -1,7 +1,7 @@
 # Versões exatas para builds reproduzíveis.
 # yt-dlp e gallery-dl mudam toda semana para acompanhar as redes sociais:
 # o Dependabot abre um PR semanal com as novas versões, testado pelo CI.
-pyTelegramBotAPI==4.37.1
+pyTelegramBotAPI==4.38.0
 requests==2.34.2
 yt-dlp[default,curl-cffi]==2026.11.23
 curl_cffi==0.17.0
