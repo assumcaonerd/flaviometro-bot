@@ -3,8 +3,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' blob:; worker-src blob:; media-src blob:; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
-<title>Extrair áudio · Flaviômetro</title>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' blob:; worker-src 'self' blob:; media-src blob:; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Áudio e texto · Flaviômetro</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#10131c;color:#f8f9ff;font:16px/1.5 system-ui,sans-serif}
 main{max-width:500px;margin:auto;padding:calc(24px + env(safe-area-inset-top)) 22px 32px}
@@ -19,11 +19,13 @@ button,.button{display:block;width:100%;font:inherit;font-weight:700;background:
 [hidden]{display:none!important}progress,audio{width:100%;margin-bottom:16px;accent-color:#76ebc5}
 footer{font-size:14px;color:#b5bed4;display:flex;gap:10px}footer svg{flex:none;margin-top:2px;color:#76ebc5}
 small{display:block;text-align:center;font-size:12px;color:#99a4ba;margin-top:30px}a{color:inherit}
+textarea{width:100%;min-height:170px;font:inherit;border-radius:12px;background:#10131c;color:white;padding:12px;border:1px solid #697890}
+#note{margin:14px 0}#notice{font-size:14px;margin:15px 0 0}#run{margin-top:10px}
 </style>
 <main>
 <header><svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round"><path d="M4 14v4m6-10v16m6-20v24m6-18v12m6-8v4"/></svg>Flaviômetro</header>
-<h1>Extrair áudio</h1>
-<p>Escolha um vídeo da galeria para salvar só o som, mesmo que o vídeo passe de 20 MB.</p>
+<h1>Áudio e texto</h1>
+<p>Extraia o som de vídeos acima de 20 MB ou transforme uma gravação em texto.</p>
 <section>
 <svg id="wave" viewBox="0 0 300 92" aria-hidden="true"></svg>
 <div aria-live="polite"><div id="status">Vídeo da galeria</div><p id="detail">MP4, MOV ou WebM</p></div>
@@ -33,9 +35,19 @@ small{display:block;text-align:center;font-size:12px;color:#99a4ba;margin-top:30
 <audio controls id="player"></audio>
 <button id="share" hidden>Compartilhar áudio</button>
 <a class="button" id="save">Salvar MP3</a>
+<button id="run" class="secondary">Transcrever este áudio</button>
 </div>
 <button id="pick">Escolher vídeo</button>
 <button id="cancel" class="secondary" hidden>Cancelar</button>
+<input type="file" hidden accept="audio/*,.mp3,.m4a,.wav,.ogg,.opus" id="speechFile">
+<button class="secondary" id="choose">Transcrever um arquivo de áudio</button>
+<p id="notice">A primeira transcrição baixa cerca de 65 MB pelo navegador. Prefira Wi-Fi.</p>
+<div id="panel" hidden>
+<p id="note" role="status"></p>
+<textarea hidden id="words" readonly aria-label="Transcrição"></textarea>
+<button hidden id="copy">Copiar texto</button>
+<button hidden class="secondary" id="stop">Cancelar transcrição</button>
+</div>
 </section>
 <footer><svg width="19" height="20" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><rect x="3" y="8" width="14" height="10" rx="2"/><path d="M6 8V5a4 4 0 018 0v3M10 12v2"/></svg>O vídeo e o áudio ficam neste aparelho. Só você escolhe se quer compartilhar.</footer>
 <small><a href="https://mediabunny.dev/" target="_blank" rel="noreferrer">Mediabunny</a> · <a href="https://lame.sourceforge.io/" target="_blank" rel="noreferrer">LAME MP3</a> · <a href="lame.txt">Licença</a> · <a href="https://www.npmjs.com/package/@mediabunny/mp3-encoder/v/1.66.8" rel="noreferrer" target="_blank">Fontes</a></small>
@@ -82,7 +94,7 @@ cancel.onclick=()=>{
 file.onchange=async()=>{
  const video=file.files[0];file.value='';
  if(!video||current)return;
- const task=current={};clearAudio();
+ const task=current={};clearAudio();resetTranscript();choose.hidden=true;
  pick.hidden=true;cancel.hidden=progress.hidden=false;cancel.disabled=false;
  progress.removeAttribute('value');wave.hidden=true;
  message('Extraindo o áudio…',mb(video.size)+' · Mantenha a tela aberta.');
@@ -107,7 +119,7 @@ file.onchange=async()=>{
  }catch(e){
   if(!task.stopped)message('Não consegui extrair o áudio','Tente um MP4 com áudio AAC ou abra esta página no Safari ou Chrome atualizado.');
  }finally{
-  input?.dispose();current=null;
+  input?.dispose();current=null;choose.hidden=false;
   if(task.stopped)message('Extração cancelada','Você pode escolher outro vídeo.');
   progress.hidden=cancel.hidden=true;pick.hidden=false;wave.hidden=!result.hidden;
   pick.textContent='Escolher outro vídeo';pick.classList.toggle('secondary',!result.hidden);
@@ -116,4 +128,5 @@ file.onchange=async()=>{
 if(window.MediabunnyMp3Encoder)MediabunnyMp3Encoder.registerMp3Encoder();
 if(!window.Mediabunny){message('Falha ao carregar','Reabra a ferramenta com conexão à internet.');pick.disabled=true}
 </script>
+<script src="local.js"></script>
 </html>
