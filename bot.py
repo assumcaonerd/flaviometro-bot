@@ -1374,15 +1374,28 @@ def poll_forever():
     offset = None
     conflicts = 0
     relay_retry = 0
+    relay_online = False
     while True:
         try:
             via_worker = VOICE_RELAY and time.monotonic() >= relay_retry
             if via_worker:
                 try:
                     ups, offset = relay_poll(offset)
+                    if not relay_online:
+                        logger.info("Cloudflare autenticada e conectada ao Telegram")
+                        relay_online = True
                 except Exception as error:
+                    relay_online = False
+                    status = getattr(getattr(error, "response", None), "status_code", None)
+                    if status == 409:
+                        # A instância anterior pode estar encerrando a consulta durante o deploy.
+                        conflicts += 1
+                        if conflicts <= 3:
+                            logger.warning("409 no Worker de voz, nova tentativa em 5 segundos")
+                            time.sleep(5)
+                            continue
                     relay_retry = time.monotonic() + 300
-                    logger.warning("Worker indisponível (%s). Retomando polling direto.", type(error).__name__)
+                    logger.warning("Worker indisponível (%s). Retomando polling direto.", status or type(error).__name__)
                     continue
             else:
                 ups = bot.get_updates(offset=offset, timeout=20, long_polling_timeout=20,
