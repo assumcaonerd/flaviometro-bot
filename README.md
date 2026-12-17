@@ -6,6 +6,20 @@ Instagram, X, YouTube, TikTok, Kwai, Pinterest e Facebook e entrega tudo no Tele
 Produção: serviço `flaviometro-bot` no Railway (projeto `flaviometro-bot`, ambiente `production`),
 com deploy automático a partir da branch `main` deste repositório.
 
+## Extrair só o áudio no celular
+
+Na conversa privada, digite `/audio` ou `/start` e toque em **Extrair áudio no celular**.
+Escolha o vídeo da galeria, mantenha a tela aberta e salve ou compartilhe o áudio.
+Para vídeos acima de 20 MB enviados no chat, o bot oferece o mesmo botão.
+Para manter o vídeo fora do Telegram, abra a ferramenta antes de selecionar o vídeo.
+
+A [ferramenta pública](https://assumcaonerd.github.io/flaviometro-bot/) fica na branch
+`gh-pages`, separada do serviço no Railway. O navegador lê o arquivo localmente com
+Mediabunny e gera MP3 com LAME. Quando falta suporte para decodificar AAC, mantém
+a faixa em M4A. A capacidade depende da memória e dos codecs do aparelho.
+Se o Telegram impedir salvar ou compartilhar, abra a página no Safari ou Chrome.
+Esse fluxo não transcreve nem envia os arquivos ao servidor.
+
 ## Vídeos enviados ao bot
 
 Na conversa privada, envie um vídeo, uma mensagem de vídeo ou um arquivo de vídeo

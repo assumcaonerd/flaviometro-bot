@@ -17,6 +17,7 @@ DATA = tempfile.TemporaryDirectory()
 telegram = types.ModuleType("telebot")
 telegram.apihelper = types.SimpleNamespace(get_updates=Mock())
 telegram_types = types.ModuleType("telebot.types")
+telegram_types.WebAppInfo = Mock()
 telegram_types.InlineKeyboardButton = Mock()
 telegram_types.InlineKeyboardMarkup = Mock()
 telegram_types.InputMediaPhoto = Mock()
@@ -237,6 +238,22 @@ class UploadTests(unittest.TestCase):
         app.handle_upload(self.msg)
         self.bot.get_file.assert_not_called()
         self.assertIn("20 MB", self.bot.reply_to.call_args.args[1])
+
+        self.assertIn("reply_markup", self.bot.reply_to.call_args.kwargs)
+
+    def test_local_audio_only_in_authorized_private_chats(self):
+        self.msg.chat.type = "group"
+        app.local_audio(self.msg)
+        self.msg.chat.type = "private"
+        self.auth.return_value = False
+        app.local_audio(self.msg)
+        self.bot.reply_to.assert_not_called()
+        self.auth.return_value = True
+        app.local_audio(self.msg)
+        self.bot.reply_to.assert_called_once()
+        self.assertIn(app.AUDIO_APP_URL, self.bot.reply_to.call_args.args[1])
+        self.assertIn("reply_markup", self.bot.reply_to.call_args.kwargs)
+        self.bot.get_file.assert_not_called()
 
     def test_no_audio(self):
         with patch.object(app, "probe", return_value={"vcodec": "h264"}):

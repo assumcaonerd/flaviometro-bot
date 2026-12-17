@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 
 import requests
 import telebot
-from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo
+from telebot.types import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, InputMediaVideo, WebAppInfo
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("flaviobot")
@@ -965,10 +965,36 @@ def added(u):
     if u.chat.type == "channel" and u.new_chat_member.status == "administrator":
         set_channel(u.chat)
 
+AUDIO_APP_URL = "https://assumcaonerd.github.io/flaviometro-bot/"
+
+def audio_app_keyboard():
+    markup = InlineKeyboardMarkup()
+    markup.add(InlineKeyboardButton("🎵 Extrair áudio no celular", web_app=WebAppInfo(url=AUDIO_APP_URL)))
+    return markup
+
+
+def offer_local_audio(m, oversized=False):
+    intro = ("O Telegram só permite que eu baixe até 20 MB. "
+             "Para extrair só o áudio, selecione o vídeo novamente na galeria.\n\n" if oversized else "")
+    bot.reply_to(m, intro + "Toque no botão e escolha o vídeo no celular. O áudio fica pronto para "
+                 "salvar ou compartilhar, sem enviar o vídeo ao bot. Se precisar, abra no navegador\n"
+                 + AUDIO_APP_URL, reply_markup=audio_app_keyboard(), disable_web_page_preview=True)
+
+
+@bot.message_handler(commands=["audio"])
+def local_audio(m):
+    if m.chat.type == "private" and authorized(m):
+        offer_local_audio(m)
+
+
 @bot.message_handler(commands=["start", "help"])
 def start(m):
     if not authorized(m): return
-    bot.reply_to(m, HELP)
+    if m.chat.type == "private":
+        bot.reply_to(m, "🎵 Para extrair só o áudio de vídeos da galeria, inclusive acima de 20 MB, "
+                     "use /audio ou o botão abaixo.\n\n" + HELP, reply_markup=audio_app_keyboard())
+    else:
+        bot.reply_to(m, HELP)
 
 def notify_owner(text):
     if not OWNER_ID: return
@@ -1088,16 +1114,15 @@ def handle_upload(m):
     if not authorized(m):
         return
     media = getattr(m, m.content_type)
-    too_large = "O Telegram só permite que eu baixe até 20 MB. Comprima o vídeo ou envie em partes."
     if (media.file_size or 0) > UPLOAD_LIMIT:
-        bot.reply_to(m, too_large)
+        offer_local_audio(m, oversized=True)
         return
     bot.reply_to(m, "Recebi o vídeo. Vou extrair o MP3 e transcrever a fala. Isso pode levar alguns minutos.")
     try:
         with JOBS, TemporaryDirectory(prefix="upload-") as work:
             remote = bot.get_file(media.file_id)
             if (remote.file_size or 0) > UPLOAD_LIMIT:
-                bot.reply_to(m, too_large)
+                offer_local_audio(m, oversized=True)
                 return
             video = os.path.join(work, "video")
             audio = os.path.join(work, "audio.mp3")
@@ -1133,8 +1158,10 @@ def handle_upload(m):
                 bot.reply_to(m, "Não consegui concluir a transcrição. Tente novamente com um trecho menor.")
     except Exception as exc:
         logger.exception("Falha no processamento do vídeo")
-        bot.reply_to(m, too_large if "file is too big" in str(exc).lower()
-                     else "Não consegui processar o vídeo. Tente reenviar em MP4.")
+        if "file is too big" in str(exc).lower():
+            offer_local_audio(m, oversized=True)
+        else:
+            bot.reply_to(m, "Não consegui processar o vídeo. Tente reenviar em MP4.")
 
 
 @bot.channel_post_handler(func=lambda m: (register_channel(m.chat), set_channel(m.chat), False)[-1] if not (m.text or m.caption) else True, content_types=["text","photo","video","document","audio","animation","voice","video_note","sticker","poll","location","contact"])
