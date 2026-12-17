@@ -502,8 +502,7 @@ def fetch_post_caption(site, url, directory=None):
         logging.info("metadados da publicação indisponíveis via página: %s", type(e).__name__)
     return ""
 
-def send_post_caption(chat_id, caption, reply_to):
-    prefix = "📝 Texto da publicação:\n"
+def send_post_caption(chat_id, caption, reply_to, prefix="📝 Texto da publicação:\n"):
     remaining = caption
     while remaining:
         # Conta unidades UTF-16 para manter margem mesmo com muitos emojis.
@@ -631,11 +630,11 @@ def fetch_with_subs(url, include_subs=True):
         raise FetchError(f"O {SITES[site][0]} pediu login para esse conteúdo. Ele pode ser privado ou restrito por idade.", log)
     raise FetchError("Não consegui baixar. O link pode não ter mídia, ser privado ou ter sido removido.", log)
 
-def probe(path):
+def probe(path, input_options=()):
     try:
         out = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
                               "format=duration,format_name:stream=codec_type,codec_name,pix_fmt,width,height",
-                              "-of", "json", path], capture_output=True, text=True, timeout=60).stdout
+                              "-of", "json", *input_options, path], capture_output=True, text=True, timeout=60).stdout
         data = json.loads(out or "{}")
     except Exception:
         return {}
@@ -835,13 +834,13 @@ def offer_audio(chat_id, items, reply_to):
         logger.warning("opção de áudio indisponível: %s", type(error).__name__)
 
 
-def encode_audio(video, output):
-    duration = probe(video).get("duration", 0)
+def encode_audio(video, output, input_options=()):
+    duration = probe(video, input_options).get("duration", 0)
     bitrate = min(128, int((LIMIT - 1024 * 1024) * 8 / (duration * 1000))) if duration > 0 else 128
     if bitrate < 32:
         return False
     result = subprocess.run(
-        ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", video, "-map", "0:a:0", "-vn",
+        ["ffmpeg", "-nostdin", "-y", "-v", "error", *input_options, "-i", video, "-map", "0:a:0", "-vn",
          "-map_metadata", "-1", "-c:a", "libmp3lame", "-b:a", f"{bitrate}k", output],
         capture_output=True, timeout=300)
     return result.returncode == 0 and os.path.isfile(output) and 0 < os.path.getsize(output) <= LIMIT
@@ -909,7 +908,7 @@ def audio_callback(c):
 def meuid(m):
     bot.reply_to(m, f"Seu ID no Telegram é {m.from_user.id}")
 
-HELP = ("Olá! Me mande um link que eu baixo na melhor qualidade e te envio aqui:\n"
+HELP = ("Olá! No privado, envie um vídeo de até 20 MB e receba o áudio em MP3 e a transcrição da fala. Pode enviar como arquivo também.\n\nMe mande um link que eu baixo na melhor qualidade e te envio aqui:\n"
         "• Instagram: reels, vídeos, fotos, carrosséis, stories e destaques\n"
         "• X (Twitter): vídeos e fotos\n• YouTube: vídeos\n• Pinterest: fotos e vídeos\n"
         "• TikTok: vídeos\n• Kwai: vídeos\n• Facebook: vídeos\n\nQuando houver texto na publicação, envio junto com a mídia. Se o vídeo tiver legenda disponível, também envio o arquivo de legenda.\nPara receber só o áudio em MP3, use o botão Baixar áudio após o envio do vídeo.\nO acesso a stories e destaques depende de uma sessão do Instagram configurada no bot.\n\n"
@@ -1053,6 +1052,90 @@ def process_url(chat_id, reply_to, url, site):
         if files:
             job_dir = job_directory(files)
             if job_dir: shutil.rmtree(job_dir, ignore_errors=True)
+
+UPLOAD_LIMIT = 20 * 1024 * 1024
+SPEECH_LOCK = threading.Lock()
+SPEECH_DIR = os.environ.get("WHISPER_DIR", "/opt/whisper")
+# Apenas contêineres de vídeo locais. Não abrir playlists ou URLs de uploads.
+UPLOAD_OPTIONS = ["-protocol_whitelist", "file", "-format_whitelist",
+                  "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,asf,flv,mpeg,mpegts"]
+
+
+def transcribe(audio):
+    prefix = audio + ".transcript"
+    with SPEECH_LOCK:
+        subprocess.run([
+            "whisper-cli", "-m", os.path.join(SPEECH_DIR, "model.bin"),
+            "--vad", "-vm", os.path.join(SPEECH_DIR, "vad.bin"),
+            "-l", os.environ.get("WHISPER_LANGUAGE", "pt"), "-t", "2", "-f", audio, "-otxt", "-of", prefix,
+        ], check=True, timeout=900, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with open(prefix + ".txt", encoding="utf-8") as result:
+        return " ".join(result.read().split())
+
+
+def private_video(m):
+    if m.chat.type != "private":
+        return False
+    if m.content_type in ("video", "video_note"):
+        return True
+    doc = m.document
+    return ((doc.mime_type or "").lower().startswith("video/") or
+            (doc.file_name or "").lower().endswith(VIDEO_EXT + (".avi", ".3gp", ".ts")))
+
+
+@bot.message_handler(func=private_video, content_types=["video", "video_note", "document"])
+def handle_upload(m):
+    if not authorized(m):
+        return
+    media = getattr(m, m.content_type)
+    too_large = "O Telegram só permite que eu baixe até 20 MB. Comprima o vídeo ou envie em partes."
+    if (media.file_size or 0) > UPLOAD_LIMIT:
+        bot.reply_to(m, too_large)
+        return
+    bot.reply_to(m, "Recebi o vídeo. Vou extrair o MP3 e transcrever a fala. Isso pode levar alguns minutos.")
+    try:
+        with JOBS, TemporaryDirectory(prefix="upload-") as work:
+            remote = bot.get_file(media.file_id)
+            if (remote.file_size or 0) > UPLOAD_LIMIT:
+                bot.reply_to(m, too_large)
+                return
+            video = os.path.join(work, "video")
+            audio = os.path.join(work, "audio.mp3")
+            with open(video, "wb") as target:
+                target.write(bot.download_file(remote.file_path))
+            info = probe(video, UPLOAD_OPTIONS)
+            if not info.get("vcodec"):
+                bot.reply_to(m, "Não consegui ler o vídeo. Tente enviar em MP4.")
+                return
+            if not info.get("acodec"):
+                bot.reply_to(m, "Esse vídeo não tem faixa de áudio para extrair ou transcrever.")
+                return
+            if not encode_audio(video, audio, input_options=UPLOAD_OPTIONS):
+                bot.reply_to(m, "Não consegui extrair o áudio. Tente enviar um trecho menor em MP4.")
+                return
+
+            def send_mp3():
+                with open(audio, "rb") as stream:
+                    return bot.send_audio(m.chat.id, stream, timeout=300,
+                                          reply_to_message_id=m.message_id, allow_sending_without_reply=True)
+            try:
+                retry(send_mp3, "MP3 do vídeo")
+            except Exception:
+                bot.reply_to(m, "Não consegui enviar o MP3. Vou tentar a transcrição.")
+            try:
+                text = transcribe(audio)
+                if text:
+                    send_post_caption(m.chat.id, text, m.message_id, prefix="📝 Transcrição do vídeo\n")
+                else:
+                    bot.reply_to(m, "Não identifiquei fala no áudio.")
+            except Exception:
+                logger.exception("Falha na transcrição do vídeo")
+                bot.reply_to(m, "Não consegui concluir a transcrição. Tente novamente com um trecho menor.")
+    except Exception as exc:
+        logger.exception("Falha no processamento do vídeo")
+        bot.reply_to(m, too_large if "file is too big" in str(exc).lower()
+                     else "Não consegui processar o vídeo. Tente reenviar em MP4.")
+
 
 @bot.channel_post_handler(func=lambda m: (register_channel(m.chat), set_channel(m.chat), False)[-1] if not (m.text or m.caption) else True, content_types=["text","photo","video","document","audio","animation","voice","video_note","sticker","poll","location","contact"])
 @bot.message_handler(func=lambda m: bool(m.text or m.caption) and not (m.text or "").startswith("/"), content_types=["text","photo","video","document","audio","animation","voice","video_note","sticker","poll","location","contact"])

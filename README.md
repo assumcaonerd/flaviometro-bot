@@ -6,6 +6,20 @@ Instagram, X, YouTube, TikTok, Kwai, Pinterest e Facebook e entrega tudo no Tele
 Produção: serviço `flaviometro-bot` no Railway (projeto `flaviometro-bot`, ambiente `production`),
 com deploy automático a partir da branch `main` deste repositório.
 
+## Vídeos enviados ao bot
+
+Na conversa privada, envie um vídeo, uma mensagem de vídeo ou um arquivo de vídeo
+de até 20 MB (limite de download da API do Telegram). O bot responde com o MP3
+e a transcrição da fala em mensagens de texto. O idioma padrão é português. Use `WHISPER_LANGUAGE=auto` para detecção automática.
+Não há leitura de texto na imagem. Em grupos e canais continua valendo o fluxo por link.
+
+O Docker inclui whisper.cpp, Whisper Base multilíngue quantizado e Silero VAD.
+O processamento é local, sem chave de API adicional. Fora do Docker, disponibilize
+`whisper-cli` no PATH e os arquivos `model.bin` e `vad.bin` do Dockerfile em
+`WHISPER_DIR` (padrão `/opt/whisper`). Uma transcrição roda por vez, com até
+15 minutos de processamento. Se ela falhar, o MP3 já enviado continua disponível.
+Os arquivos temporários são removidos ao fim do processamento.
+
 ## Como funciona
 
 1. O usuário manda um link (conversa privada, canal oficial ou grupo de comentários do canal).

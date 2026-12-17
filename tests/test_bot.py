@@ -17,6 +17,8 @@ DATA = tempfile.TemporaryDirectory()
 telegram = types.ModuleType("telebot")
 telegram.apihelper = types.SimpleNamespace(get_updates=Mock())
 telegram_types = types.ModuleType("telebot.types")
+telegram_types.InlineKeyboardButton = Mock()
+telegram_types.InlineKeyboardMarkup = Mock()
 telegram_types.InputMediaPhoto = Mock()
 telegram_types.InputMediaVideo = Mock()
 client = Mock()
@@ -201,6 +203,61 @@ class IphoneTests(unittest.TestCase):
                 out = app.normalize_video(src)
             encode.assert_not_called()
             self.assertTrue(app.ios_compatible(app.probe(out), out))
+
+
+class UploadTests(unittest.TestCase):
+    def setUp(self):
+        self.bot = Mock()
+        self.bot.get_file.return_value = types.SimpleNamespace(file_size=10, file_path="file")
+        self.bot.download_file.return_value = b"video"
+        self.msg = types.SimpleNamespace(
+            chat=types.SimpleNamespace(type="private", id=23), message_id=7,
+            content_type="video", video=types.SimpleNamespace(file_size=10, file_id="abc"))
+        self.enterContext(patch.object(app, "bot", self.bot))
+        self.auth = self.enterContext(patch.object(app, "authorized", return_value=True))
+
+    def test_private_uploads_only(self):
+        self.assertTrue(app.private_video(self.msg))
+        self.msg.content_type = "document"
+        self.msg.document = types.SimpleNamespace(mime_type=None, file_name="teste.MP4")
+        self.assertTrue(app.private_video(self.msg))
+        self.msg.document.file_name = "teste.pdf"
+        self.assertFalse(app.private_video(self.msg))
+        self.msg.content_type = "video_note"
+        self.assertTrue(app.private_video(self.msg))
+        self.msg.chat.type = "supergroup"
+        self.assertFalse(app.private_video(self.msg))
+
+    def test_rejected_before_download(self):
+        self.auth.return_value = False
+        app.handle_upload(self.msg)
+        self.bot.reply_to.assert_not_called()
+        self.auth.return_value = True
+        self.msg.video.file_size = app.UPLOAD_LIMIT + 1
+        app.handle_upload(self.msg)
+        self.bot.get_file.assert_not_called()
+        self.assertIn("20 MB", self.bot.reply_to.call_args.args[1])
+
+    def test_no_audio(self):
+        with patch.object(app, "probe", return_value={"vcodec": "h264"}):
+            app.handle_upload(self.msg)
+        self.assertIn("não tem faixa", self.bot.reply_to.call_args.args[1])
+        self.bot.send_audio.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg ausente")
+    def test_mp3_before_transcript_and_cleanup(self):
+        self.bot.download_file.return_value = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=64x64",
+            "-f", "lavfi", "-i", "sine", "-t", "1", "-movflags", "frag_keyframe+empty_moov",
+            "-f", "mp4", "pipe:1"])
+        def recognize(path):
+            self.bot.send_audio.assert_called_once()
+            self.assertEqual(app.probe(path)["acodec"], "mp3")
+            return "Olá, Brasil!"
+        with patch.object(app, "transcribe", side_effect=recognize) as speech:
+            app.handle_upload(self.msg)
+        self.assertFalse(Path(speech.call_args.args[0]).exists())
+        self.assertIn("Olá, Brasil!", self.bot.send_message.call_args.args[1])
 
 
 def tearDownModule():
