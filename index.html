@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' blob:; worker-src blob:; media-src blob:; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>Extrair áudio · Flaviômetro</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#10131c;color:#f8f9ff;font:16px/1.5 system-ui,sans-serif}
+main{max-width:500px;margin:auto;padding:calc(24px + env(safe-area-inset-top)) 22px 32px}
+header{display:flex;align-items:center;gap:10px;font-weight:750;letter-spacing:-.5px;font-size:19px}
+svg{vertical-align:middle}header svg{color:#76ebc5}
+h1{font-size:clamp(32px,9vw,42px);line-height:1.15;letter-spacing:-1.6px;margin:26px 0 8px}
+p{margin:0;color:#c0c6d8}section{background:#1c2131;border:1px solid #343b50;border-radius:24px;margin:24px 0 20px;padding:22px;text-align:center}
+#wave{width:100%;height:92px;margin:8px 0 20px}#status{font-weight:650;overflow-wrap:anywhere}
+#detail{font-size:14px;margin:6px 0 20px}
+button,.button{display:block;width:100%;font:inherit;font-weight:700;background:#76ebc5;color:#101820;padding:15px 10px;border:0;border-radius:15px;cursor:pointer;text-decoration:none}
+.secondary{background:#323b52;color:white;margin-top:10px}button:disabled{opacity:.6}
+[hidden]{display:none!important}progress,audio{width:100%;margin-bottom:16px;accent-color:#76ebc5}
+footer{font-size:14px;color:#b5bed4;display:flex;gap:10px}footer svg{flex:none;margin-top:2px;color:#76ebc5}
+small{display:block;text-align:center;font-size:12px;color:#99a4ba;margin-top:30px}a{color:inherit}
+</style>
+<main>
+<header><svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round"><path d="M4 14v4m6-10v16m6-20v24m6-18v12m6-8v4"/></svg>Flaviômetro</header>
+<h1>Extrair áudio</h1>
+<p>Escolha um vídeo da galeria para salvar só o som, mesmo que o vídeo passe de 20 MB.</p>
+<section>
+<svg id="wave" viewBox="0 0 300 92" aria-hidden="true"></svg>
+<div aria-live="polite"><div id="status">Vídeo da galeria</div><p id="detail">MP4, MOV ou WebM</p></div>
+<input hidden type="file" id="file" accept="video/*,.mov,.mp4,.webm,.m4v,.mkv">
+<progress id="progress" max="1" hidden aria-label="Extração"></progress>
+<div id="result" hidden>
+<audio controls id="player"></audio>
+<button id="share" hidden>Compartilhar áudio</button>
+<a class="button" id="save">Salvar MP3</a>
+</div>
+<button id="pick">Escolher vídeo</button>
+<button id="cancel" class="secondary" hidden>Cancelar</button>
+</section>
+<footer><svg width="19" height="20" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none"><rect x="3" y="8" width="14" height="10" rx="2"/><path d="M6 8V5a4 4 0 018 0v3M10 12v2"/></svg>O vídeo e o áudio ficam neste aparelho. Só você escolhe se quer compartilhar.</footer>
+<small><a href="https://mediabunny.dev/" target="_blank" rel="noreferrer">Mediabunny</a> · <a href="https://lame.sourceforge.io/" target="_blank" rel="noreferrer">LAME MP3</a> · <a href="lame.txt">Licença</a> · <a href="https://www.npmjs.com/package/@mediabunny/mp3-encoder/v/1.66.8" rel="noreferrer" target="_blank">Fontes</a></small>
+</main>
+<script src="media.js"></script>
+<script src="mp3.js"></script>
+<script>
+const byId=id=>document.getElementById(id);
+const [wave,statusBox,detail,file,progress,result,player,share,save,pick,cancel]=
+ 'wave status detail file progress result player share save pick cancel'.split(' ').map(byId);
+for(let i=0;i<60;i++){
+ const h=6+Math.sin(Math.PI*i/60)*(16+66*Math.pow(Math.sin(i*.29)*Math.cos(i*.71),2));
+ wave.innerHTML+='<rect rx="1.6" x="'+(i*5+1)+'" y="'+(46-h/2)+'" width="3.2" height="'+h+'" fill="hsl('+(160+i*1.55)+' 76% 73%)"/>';
+}
+function message(title,info){statusBox.textContent=title;detail.textContent=info}
+function mb(n){return (n/1048576).toLocaleString('pt-BR',{maximumFractionDigits:2})+' MB'}
+let current,outputFile,url;
+function clearAudio(){
+ player.removeAttribute('src');player.load();
+ if(url)URL.revokeObjectURL(url);
+ url=outputFile=null;save.removeAttribute('href');result.hidden=true;
+}
+function showAudio(buffer,video,ext){
+ if(!buffer?.byteLength)throw Error();
+ const name=(video.name.replace(/\.[^.]+$/,'')||'audio')+'.'+ext;
+ outputFile=new File([buffer],name,{type:ext==='mp3'?'audio/mpeg':'audio/mp4'});
+ url=URL.createObjectURL(outputFile);player.src=url;save.href=url;save.download=name;
+ save.textContent='Salvar '+ext.toUpperCase();
+ share.hidden=!navigator.canShare?.({files:[outputFile]});
+ save.classList.toggle('secondary',!share.hidden);
+ result.hidden=false;
+ message('Áudio pronto',name+' · '+mb(outputFile.size)+(ext==='m4a'?' · Este aparelho permite manter o áudio original em M4A.':''));
+}
+share.onclick=async()=>{
+ try{await navigator.share({files:[outputFile]})}
+ catch(e){if(e.name!=='AbortError')detail.textContent='Use Salvar ou abra esta página no navegador do celular.'}
+};
+pick.onclick=()=>file.click();
+cancel.onclick=()=>{
+ if(!current)return;
+ current.stopped=true;cancel.disabled=true;
+ current.job?.cancel().catch(()=>{});
+};
+file.onchange=async()=>{
+ const video=file.files[0];file.value='';
+ if(!video||current)return;
+ const task=current={};clearAudio();
+ pick.hidden=true;cancel.hidden=progress.hidden=false;cancel.disabled=false;
+ progress.removeAttribute('value');wave.hidden=true;
+ message('Extraindo o áudio…',mb(video.size)+' · Mantenha a tela aberta.');
+ let input;
+ try{
+  const M=Mediabunny;
+  input=new M.Input({source:new M.BlobSource(video),formats:M.ALL_FORMATS});
+  const track=await input.getPrimaryAudioTrack();
+  if(!track){message('Sem áudio','Escolha um vídeo com uma faixa de áudio.');return}
+  const aac=await track.getCodec()==='aac';
+  const mp3=await track.canDecode() && !!window.MediabunnyMp3Encoder;
+  if(!mp3&&!aac)throw Error();
+  if(task.stopped)return;
+  const output=new M.Output({format:mp3?new M.Mp3OutputFormat():new M.Mp4OutputFormat(),target:new M.BufferTarget()});
+  const job=task.job=await M.Conversion.init({input,output,tracks:'primary',video:{discard:true},
+    audio:mp3?{codec:'mp3',bitrate:128000,sampleRate:44100,numberOfChannels:2}:{codec:'aac'},tags:{}});
+  if(!job.isValid)throw Error();
+  if(task.stopped)return;
+  job.onProgress=p=>{progress.value=p;statusBox.textContent='Extraindo o áudio · '+Math.round(p*100)+'%'};
+  await job.execute();
+  if(!task.stopped)showAudio(output.target.buffer,video,mp3?'mp3':'m4a');
+ }catch(e){
+  if(!task.stopped)message('Não consegui extrair o áudio','Tente um MP4 com áudio AAC ou abra esta página no Safari ou Chrome atualizado.');
+ }finally{
+  input?.dispose();current=null;
+  if(task.stopped)message('Extração cancelada','Você pode escolher outro vídeo.');
+  progress.hidden=cancel.hidden=true;pick.hidden=false;wave.hidden=!result.hidden;
+  pick.textContent='Escolher outro vídeo';pick.classList.toggle('secondary',!result.hidden);
+ }
+};
+if(window.MediabunnyMp3Encoder)MediabunnyMp3Encoder.registerMp3Encoder();
+if(!window.Mediabunny){message('Falha ao carregar','Reabra a ferramenta com conexão à internet.');pick.disabled=true}
+</script>
+</html>
