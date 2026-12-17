@@ -1,3 +1,4 @@
+import hmac
 import os, re, glob, json, shutil, subprocess, time, uuid, logging, threading, socket, ipaddress, html as htmlmod
 from urllib.parse import urlparse, urljoin
 from tempfile import TemporaryDirectory
@@ -965,19 +966,23 @@ def added(u):
     if u.chat.type == "channel" and u.new_chat_member.status == "administrator":
         set_channel(u.chat)
 
+VOICE_RELAY = os.environ.get("VOICE_RELAY", "").strip().rstrip("/")
+if VOICE_RELAY and not re.fullmatch(r"https://flaviometro-voz\.[a-zA-Z0-9-]+\.workers\.dev", VOICE_RELAY):
+    raise ValueError("Endereço do Worker de voz inválido")
+
 AUDIO_APP_URL = "https://assumcaonerd.github.io/flaviometro-bot/"
 
 def audio_app_keyboard():
     markup = InlineKeyboardMarkup()
-    markup.add(InlineKeyboardButton("🎵 Extrair áudio no celular", web_app=WebAppInfo(url=AUDIO_APP_URL)))
+    markup.add(InlineKeyboardButton("🎵 Áudio e texto no celular", web_app=WebAppInfo(url=AUDIO_APP_URL)))
     return markup
 
 
 def offer_local_audio(m, oversized=False):
     intro = ("O Telegram só permite que eu baixe até 20 MB. "
              "Para extrair só o áudio, selecione o vídeo novamente na galeria.\n\n" if oversized else "")
-    bot.reply_to(m, intro + "Toque no botão e escolha o vídeo no celular. O áudio fica pronto para "
-                 "salvar ou compartilhar, sem enviar o vídeo ao bot. Se precisar, abra no navegador\n"
+    bot.reply_to(m, intro + "Toque no botão para extrair o áudio de um vídeo ou transcrever uma gravação em português. "
+                 "Tudo é processado no celular. Se precisar, abra no navegador\n"
                  + AUDIO_APP_URL, reply_markup=audio_app_keyboard(), disable_web_page_preview=True)
 
 
@@ -991,8 +996,11 @@ def local_audio(m):
 def start(m):
     if not authorized(m): return
     if m.chat.type == "private":
-        bot.reply_to(m, "🎵 Para extrair só o áudio de vídeos da galeria, inclusive acima de 20 MB, "
-                     "use /audio ou o botão abaixo.\n\n" + HELP, reply_markup=audio_app_keyboard())
+        voice_help = ("🎙️ Áudios e mensagens de voz de até 20 MB enviados no privado são "
+                      "transcritos automaticamente pela Cloudflare, conforme a cota gratuita.\n\n"
+                      if VOICE_RELAY else "")
+        bot.reply_to(m, voice_help + "🎵 Para extrair áudio ou transcrever no celular, use /audio "
+                     "ou o botão abaixo.\n\n" + HELP, reply_markup=audio_app_keyboard())
     else:
         bot.reply_to(m, HELP)
 
@@ -1343,13 +1351,42 @@ def announce_start():
         with open(stamp, "w") as fh: fh.write(str(time.time()))
     except OSError: pass
 
+def relay_poll(offset):
+    # Substitui a consulta periódica ao Telegram. Nenhum arquivo é enviado
+    # ao Worker pelo bot. A chave HMAC nunca é incluída na requisição.
+    acl = load_acl()
+    payload = json.dumps(dict(time=int(time.time()), offset=offset,
+                              owner=acl["owner"], allowed=acl["allowed"],
+                              channel=load_chan().get("id")), separators=(",", ":")).encode()
+    signature = hmac.digest(TOKEN.encode(), b"flaviometro-poll-v1:" + payload, "sha256").hex()
+    response = requests.post(VOICE_RELAY + "/poll", data=payload, timeout=(5, 50),
+                             headers={"X-Signature": signature}, allow_redirects=False)
+    response.raise_for_status()
+    expected = hmac.digest(TOKEN.encode(), b"flaviometro-result-v1:" + signature.encode() +
+                           b":" + response.content, "sha256").hex()
+    if not hmac.compare_digest(expected, response.headers.get("X-Signature", "")):
+        raise ValueError("Resposta do Worker inválida")
+    body = response.json()
+    return [telebot.types.Update.de_json(u) for u in body["updates"]], body["next"]
+
+
 def poll_forever():
     offset = None
     conflicts = 0
+    relay_retry = 0
     while True:
         try:
-            ups = bot.get_updates(offset=offset, timeout=20, long_polling_timeout=20,
-                                  allowed_updates=["message", "channel_post", "callback_query", "my_chat_member"])
+            via_worker = VOICE_RELAY and time.monotonic() >= relay_retry
+            if via_worker:
+                try:
+                    ups, offset = relay_poll(offset)
+                except Exception as error:
+                    relay_retry = time.monotonic() + 300
+                    logger.warning("Worker indisponível (%s). Retomando polling direto.", type(error).__name__)
+                    continue
+            else:
+                ups = bot.get_updates(offset=offset, timeout=20, long_polling_timeout=20,
+                                      allowed_updates=["message", "channel_post", "callback_query", "my_chat_member"])
             LAST_POLL[0] = time.time()
             if not TG_OK[0]:
                 logger.info("Telegram conectado; polling ativo")
@@ -1369,7 +1406,8 @@ def poll_forever():
             TG_OK[0] = False
             logger.warning("getUpdates falhou: %s", type(e).__name__); time.sleep(3); continue
         if ups:
-            offset = ups[-1].update_id + 1
+            if not via_worker:
+                offset = ups[-1].update_id + 1
             try: bot.process_new_updates(ups)
             except Exception: logger.exception("falha ao despachar updates")
 

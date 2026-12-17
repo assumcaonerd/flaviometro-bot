@@ -206,6 +206,31 @@ class IphoneTests(unittest.TestCase):
             self.assertTrue(app.ios_compatible(app.probe(out), out))
 
 
+class RelayTests(unittest.TestCase):
+    def test_signed_poll_advances_past_private_voice(self):
+        def send(url, data, headers, **kwargs):
+            self.assertNotIn(app.TOKEN.encode(), data)
+            signature = app.hmac.digest(app.TOKEN.encode(), b"flaviometro-poll-v1:" + data, "sha256").hex()
+            self.assertEqual(headers["X-Signature"], signature)
+            self.assertFalse(kwargs["allow_redirects"])
+            self.assertEqual(json.loads(data)["offset"], 10)
+            response = Mock()
+            response.content = b'{"updates":[],"next":11}'
+            response.headers = {"X-Signature": app.hmac.digest(
+                app.TOKEN.encode(), b"flaviometro-result-v1:" + signature.encode() +
+                b":" + response.content, "sha256").hex()}
+            response.json.return_value = json.loads(response.content)
+            return response
+        with patch.object(app.requests, "post", create=True, side_effect=send):
+            self.assertEqual(app.relay_poll(10), ([], 11))
+
+    def test_rejects_unsigned_response(self):
+        response = Mock(headers={}, content=b'{"updates":[],"next":25}')
+        with patch.object(app.requests, "post", create=True, return_value=response):
+            with self.assertRaises(ValueError):
+                app.relay_poll(None)
+
+
 class UploadTests(unittest.TestCase):
     def setUp(self):
         self.bot = Mock()

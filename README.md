@@ -6,9 +6,9 @@ Instagram, X, YouTube, TikTok, Kwai, Pinterest e Facebook e entrega tudo no Tele
 Produção: serviço `flaviometro-bot` no Railway (projeto `flaviometro-bot`, ambiente `production`),
 com deploy automático a partir da branch `main` deste repositório.
 
-## Extrair só o áudio no celular
+## Áudio e texto no celular
 
-Na conversa privada, digite `/audio` ou `/start` e toque em **Extrair áudio no celular**.
+Na conversa privada, digite `/audio` ou `/start` e toque em **Áudio e texto no celular**.
 Escolha o vídeo da galeria, mantenha a tela aberta e salve ou compartilhe o áudio.
 Para vídeos acima de 20 MB enviados no chat, o bot oferece o mesmo botão.
 Para manter o vídeo fora do Telegram, abra a ferramenta antes de selecionar o vídeo.
@@ -18,7 +18,17 @@ A [ferramenta pública](https://assumcaonerd.github.io/flaviometro-bot/) fica na
 Mediabunny e gera MP3 com LAME. Quando falta suporte para decodificar AAC, mantém
 a faixa em M4A. A capacidade depende da memória e dos codecs do aparelho.
 Se o Telegram impedir salvar ou compartilhar, abra a página no Safari ou Chrome.
-Esse fluxo não transcreve nem envia os arquivos ao servidor.
+Toque em **Transcrever este áudio** após a extração ou em **Transcrever um arquivo de áudio**
+para escolher uma gravação. O Whisper Base quantizado funciona em português no navegador.
+O primeiro uso baixa cerca de 65 MB. O navegador pode guardar o modelo para uso posterior.
+O vídeo e o áudio permanecem no aparelho. A transcrição automática pode errar palavras.
+
+## Mensagens de voz e áudio no Telegram
+
+A integração opcional em [cloudflare](cloudflare/README.md) usa Workers Free,
+Queues e Workers AI. Sem `VOICE_RELAY`, o bot continua consultando o Telegram diretamente
+e a transcrição das mensagens de voz pelo Worker fica desligada.
+O processamento preexistente dos vídeos enviados ao bot permanece no Railway.
 
 ## Vídeos enviados ao bot
 

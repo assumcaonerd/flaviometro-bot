@@ -1,0 +1,13 @@
+{
+  "name": "flaviometro-voz",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-06-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "ai": { "binding": "AI" },
+  "queues": {
+    "producers": [{ "binding": "VOICE", "queue": "flaviometro-voz" }],
+    "consumers": [{ "queue": "flaviometro-voz", "max_batch_size": 1, "max_retries": 0 }]
+  }
+}
