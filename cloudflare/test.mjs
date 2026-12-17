@@ -74,3 +74,11 @@ test('O áudio vai do Telegram à IA e na falta de cota é oferecido o modo loca
   assert.equal(split(long).join(''),long);
   assert.ok(split(long).every(s=>s.length<=3900 && s.isWellFormed()));
 });
+
+test('Bloqueia redirecionamento sem usar redirect error incompatível com workerd', async t=>{
+  const calls=t.mock.method(globalThis,'fetch',async()=>new Response(null,{status:302,
+    headers:{Location:'https://example.invalid'}}));
+  await assert.rejects(processAudio({...audioRef(voice),privileged:false,channel:-5},env),/redirect/);
+  assert.equal(calls.mock.callCount(),1);
+  assert.equal(calls.mock.calls[0].arguments[1].redirect,'manual');
+});

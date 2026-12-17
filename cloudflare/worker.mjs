@@ -6,9 +6,10 @@ const encoder = new TextEncoder();
 
 async function telegram(env, method, data) {
   const response = await fetch('https://api.telegram.org/bot'+env.TELEGRAM_BOT_TOKEN+'/'+method, {
-    method:'POST', redirect:'error', headers:{'Content-Type':'application/json'},
+    method:'POST', redirect:'manual', headers:{'Content-Type':'application/json'},
     body:JSON.stringify(data)
   });
+  if (response.status >= 300 && response.status < 400) throw new Error('redirect');
   const body = await response.json();
   if (!body.ok) throw new Error('telegram', {cause:body.error_code});
   return body.result;
@@ -91,7 +92,7 @@ export async function processAudio(job,env) {
     if(file.file_size>limit)return send(oversized);
     if(!file.file_path)throw new Error('file');
     const audio=await fetch('https://api.telegram.org/file/bot'+env.TELEGRAM_BOT_TOKEN+'/'+file.file_path,
-      {redirect:'error'});
+      {redirect:'manual'});
     if(!audio.ok||!audio.body)throw new Error('download');
     if(Number(audio.headers.get('content-length'))>limit)return send(oversized);
     const result=await env.AI.run('@cf/openai/whisper-large-v3-turbo',{
