@@ -20,6 +20,18 @@ a faixa em M4A. A capacidade depende da memória e dos codecs do aparelho.
 Se o Telegram impedir salvar ou compartilhar, abra a página no Safari ou Chrome.
 Esse fluxo não transcreve nem envia os arquivos ao servidor.
 
+## Transcrição de áudio e mensagens de voz
+
+Envie na conversa privada uma mensagem de voz ou um arquivo MP3, M4A, WAV ou OGG
+de até 20 MB, inclusive como documento. O bot envia a transcrição em português
+sem devolver uma cópia do áudio. Também funciona com o áudio salvo pelo comando
+`/audio`. O envio ao bot é necessário para transcrever no servidor.
+
+O FFmpeg converte a fala em WAV mono de 16 kHz, em partes de até 10 minutos.
+O Whisper processa cada parte e o bot envia o texto em ordem. Os arquivos
+temporários são apagados ao final. O processamento usa CPU, memória e disco
+da hospedagem existente, sem uma API paga adicional.
+
 ## Vídeos enviados ao bot
 
 Na conversa privada, envie um vídeo, uma mensagem de vídeo ou um arquivo de vídeo
@@ -31,7 +43,7 @@ O Docker inclui whisper.cpp, Whisper Base multilíngue quantizado e Silero VAD.
 O processamento é local, sem chave de API adicional. Fora do Docker, disponibilize
 `whisper-cli` no PATH e os arquivos `model.bin` e `vad.bin` do Dockerfile em
 `WHISPER_DIR` (padrão `/opt/whisper`). Uma transcrição roda por vez, com até
-15 minutos de processamento. Se ela falhar, o MP3 já enviado continua disponível.
+15 minutos de processamento por trecho. Se ela falhar, o MP3 já enviado continua disponível.
 Os arquivos temporários são removidos ao fim do processamento.
 
 ## Como funciona

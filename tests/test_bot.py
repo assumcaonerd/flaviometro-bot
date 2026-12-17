@@ -217,6 +217,67 @@ class UploadTests(unittest.TestCase):
         self.enterContext(patch.object(app, "bot", self.bot))
         self.auth = self.enterContext(patch.object(app, "authorized", return_value=True))
 
+    def test_audio_routing(self):
+        for kind in ("audio", "voice"):
+            self.msg.content_type = kind
+            self.assertTrue(app.private_audio(self.msg))
+            self.msg.chat.type = "group"
+            self.assertFalse(app.private_audio(self.msg))
+            self.msg.chat.type = "private"
+        self.msg.content_type = "document"
+        self.msg.document = types.SimpleNamespace(mime_type=None, file_name="gravacao.M4A")
+        self.assertTrue(app.private_audio(self.msg))
+        self.msg.document.file_name = "foto.jpg"
+        self.assertFalse(app.private_audio(self.msg))
+        self.msg.document.mime_type = "audio/ogg"
+        self.assertTrue(app.private_audio(self.msg))
+
+    def test_voice_privacy_limit_and_silence(self):
+        self.msg.content_type = "voice"
+        self.msg.voice = self.msg.video
+        self.auth.return_value = False
+        app.handle_upload(self.msg)
+        self.bot.get_file.assert_not_called()
+        self.auth.return_value = True
+        self.bot.get_file.return_value.file_size = app.UPLOAD_LIMIT + 1
+        app.handle_upload(self.msg)
+        self.bot.download_file.assert_not_called()
+        self.assertIn("20 MB", self.bot.reply_to.call_args.args[1])
+        self.assertNotIn("reply_markup", self.bot.reply_to.call_args.kwargs)
+        self.bot.get_file.return_value.file_size = 10
+        with patch.object(app, "transcribe_upload", return_value=""):
+            app.handle_upload(self.msg)
+        self.assertIn("Não identifiquei fala", self.bot.reply_to.call_args.args[1])
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg ausente")
+    def test_audio_without_duplicate_mp3(self):
+        for kind, ext in (("audio", "mp3"), ("document", "m4a"), ("voice", "ogg"), ("audio", "wav")):
+            with self.subTest(ext=ext), tempfile.TemporaryDirectory() as work:
+                path = Path(work) / ("fala." + ext)
+                subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine", "-t", "1",
+                                *(["-c:a", "libopus"] if ext == "ogg" else []), str(path)], check=True)
+                self.bot.download_file.return_value = path.read_bytes()
+                self.msg.content_type = kind
+                setattr(self.msg, kind, types.SimpleNamespace(file_id="a", file_size=path.stat().st_size,
+                                                            mime_type=None, file_name=path.name))
+                with patch.object(app, "transcribe", return_value="Bom dia!") as speech:
+                    app.handle_upload(self.msg)
+                speech.assert_called_once()
+                self.assertFalse(Path(speech.call_args.args[0]).exists())
+                self.assertEqual(self.bot.send_message.call_args.args[1], "📝 Transcrição do áudio\nBom dia!")
+                self.bot.send_audio.assert_not_called()
+                self.bot.reset_mock()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg ausente")
+    def test_long_audio_preserves_last_part(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "long.ogg"
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
+                            "-t", "602", "-c:a", "libopus", str(path)], check=True)
+            with patch.object(app, "transcribe", side_effect=["Início.", "Fim."]) as speech:
+                self.assertEqual(app.transcribe_upload(str(path), work), "Início. Fim.")
+                self.assertEqual(speech.call_count, 2)
+
     def test_private_uploads_only(self):
         self.assertTrue(app.private_video(self.msg))
         self.msg.content_type = "document"

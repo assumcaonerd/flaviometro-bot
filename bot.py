@@ -908,7 +908,7 @@ def audio_callback(c):
 def meuid(m):
     bot.reply_to(m, f"Seu ID no Telegram é {m.from_user.id}")
 
-HELP = ("Olá! No privado, envie um vídeo de até 20 MB e receba o áudio em MP3 e a transcrição da fala. Pode enviar como arquivo também.\n\nMe mande um link que eu baixo na melhor qualidade e te envio aqui:\n"
+HELP = ("Olá! Envie no privado um áudio ou mensagem de voz de até 20 MB para receber a transcrição automática em português.\n\nEnvie um vídeo de até 20 MB e receba o áudio em MP3 e a transcrição da fala. Pode enviar como arquivo também.\n\nMe mande um link que eu baixo na melhor qualidade e te envio aqui:\n"
         "• Instagram: reels, vídeos, fotos, carrosséis, stories e destaques\n"
         "• X (Twitter): vídeos e fotos\n• YouTube: vídeos\n• Pinterest: fotos e vídeos\n"
         "• TikTok: vídeos\n• Kwai: vídeos\n• Facebook: vídeos\n\nQuando houver texto na publicação, envio junto com a mídia. Se o vídeo tiver legenda disponível, também envio o arquivo de legenda.\nPara receber só o áudio em MP3, use o botão Baixar áudio após o envio do vídeo.\nO acesso a stories e destaques depende de uma sessão do Instagram configurada no bot.\n\n"
@@ -977,7 +977,7 @@ def offer_local_audio(m, oversized=False):
     intro = ("O Telegram só permite que eu baixe até 20 MB. "
              "Para extrair só o áudio, selecione o vídeo novamente na galeria.\n\n" if oversized else "")
     bot.reply_to(m, intro + "Toque no botão e escolha o vídeo no celular. O áudio fica pronto para "
-                 "salvar ou compartilhar, sem enviar o vídeo ao bot. Se precisar, abra no navegador\n"
+                 "salvar ou compartilhar, sem enviar o vídeo ao bot. Para transcrever, envie o áudio salvo aqui (até 20 MB). Se precisar, abra no navegador\n"
                  + AUDIO_APP_URL, reply_markup=audio_app_keyboard(), disable_web_page_preview=True)
 
 
@@ -1109,33 +1109,88 @@ def private_video(m):
             (doc.file_name or "").lower().endswith(VIDEO_EXT + (".avi", ".3gp", ".ts")))
 
 
+def private_audio(m):
+    if m.chat.type != "private":
+        return False
+    if m.content_type in ("audio", "voice"):
+        return True
+    if m.content_type != "document":
+        return False
+    doc = m.document
+    return ((doc.mime_type or "").lower().startswith("audio/") or
+            (doc.file_name or "").lower().endswith((".mp3", ".m4a", ".wav", ".ogg", ".oga", ".opus")))
+
+
+def transcribe_upload(source, work):
+    # O Whisper lê cada arquivo inteiro na memória. Divida áudios longos sem
+    # converter para MP3 nem perder o fim da gravação.
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file",
+        "-format_whitelist", "mp3,mov,mp4,m4a,3gp,3g2,mj2,wav,ogg,aac,flac,matroska,webm",
+        "-i", source, "-map", "0:a:0", "-vn", "-map_metadata", "-1",
+        "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le",
+        "-f", "segment", "-segment_time", "600", "-reset_timestamps", "1",
+        os.path.join(work, "fala-%06d.wav"),
+    ], check=True, timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    parts = sorted(glob.glob(os.path.join(work, "fala-*.wav")))
+    if not parts:
+        raise ValueError("Nenhuma faixa de áudio")
+    return " ".join(filter(None, (transcribe(part) for part in parts)))
+
+
+def reply_transcript(m, text, source):
+    if text:
+        send_post_caption(m.chat.id, text, m.message_id, prefix=f"📝 Transcrição do {source}\n")
+    else:
+        bot.reply_to(m, "Não identifiquei fala no áudio.")
+
+
+def upload_too_large(m, is_audio):
+    if is_audio:
+        bot.reply_to(m, "O Telegram só permite que eu baixe até 20 MB. Envie o áudio em partes menores.")
+    else:
+        offer_local_audio(m, oversized=True)
+
+
+@bot.message_handler(func=private_audio, content_types=["audio", "voice", "document"])
 @bot.message_handler(func=private_video, content_types=["video", "video_note", "document"])
 def handle_upload(m):
     if not authorized(m):
         return
+    is_audio = private_audio(m)
     media = getattr(m, m.content_type)
     if (media.file_size or 0) > UPLOAD_LIMIT:
-        offer_local_audio(m, oversized=True)
+        upload_too_large(m, is_audio)
         return
-    bot.reply_to(m, "Recebi o vídeo. Vou extrair o MP3 e transcrever a fala. Isso pode levar alguns minutos.")
+    bot.reply_to(m, "Recebi o áudio. Vou transcrever a fala em português." if is_audio else
+                 "Recebi o vídeo. Vou extrair o MP3 e transcrever a fala. Isso pode levar alguns minutos.")
     try:
         with JOBS, TemporaryDirectory(prefix="upload-") as work:
             remote = bot.get_file(media.file_id)
             if (remote.file_size or 0) > UPLOAD_LIMIT:
-                offer_local_audio(m, oversized=True)
+                upload_too_large(m, is_audio)
                 return
-            video = os.path.join(work, "video")
+            source = os.path.join(work, "original")
             audio = os.path.join(work, "audio.mp3")
-            with open(video, "wb") as target:
+            with open(source, "wb") as target:
                 target.write(bot.download_file(remote.file_path))
-            info = probe(video, UPLOAD_OPTIONS)
+            if is_audio:
+                try:
+                    text = transcribe_upload(source, work)
+                except (subprocess.SubprocessError, OSError, ValueError):
+                    logger.exception("Falha na transcrição do áudio")
+                    bot.reply_to(m, "Não consegui transcrever. Envie um trecho menor em MP3, M4A, WAV ou OGG.")
+                    return
+                reply_transcript(m, text, "áudio")
+                return
+            info = probe(source, UPLOAD_OPTIONS)
             if not info.get("vcodec"):
                 bot.reply_to(m, "Não consegui ler o vídeo. Tente enviar em MP4.")
                 return
             if not info.get("acodec"):
                 bot.reply_to(m, "Esse vídeo não tem faixa de áudio para extrair ou transcrever.")
                 return
-            if not encode_audio(video, audio, input_options=UPLOAD_OPTIONS):
+            if not encode_audio(source, audio, input_options=UPLOAD_OPTIONS):
                 bot.reply_to(m, "Não consegui extrair o áudio. Tente enviar um trecho menor em MP4.")
                 return
 
@@ -1148,20 +1203,17 @@ def handle_upload(m):
             except Exception:
                 bot.reply_to(m, "Não consegui enviar o MP3. Vou tentar a transcrição.")
             try:
-                text = transcribe(audio)
-                if text:
-                    send_post_caption(m.chat.id, text, m.message_id, prefix="📝 Transcrição do vídeo\n")
-                else:
-                    bot.reply_to(m, "Não identifiquei fala no áudio.")
+                reply_transcript(m, transcribe(audio), "vídeo")
             except Exception:
                 logger.exception("Falha na transcrição do vídeo")
                 bot.reply_to(m, "Não consegui concluir a transcrição. Tente novamente com um trecho menor.")
     except Exception as exc:
-        logger.exception("Falha no processamento do vídeo")
+        logger.exception("Falha no processamento do arquivo")
         if "file is too big" in str(exc).lower():
-            offer_local_audio(m, oversized=True)
+            upload_too_large(m, is_audio)
         else:
-            bot.reply_to(m, "Não consegui processar o vídeo. Tente reenviar em MP4.")
+            bot.reply_to(m, "Não consegui processar o áudio. Tente reenviar em MP3." if is_audio else
+                         "Não consegui processar o vídeo. Tente reenviar em MP4.")
 
 
 @bot.channel_post_handler(func=lambda m: (register_channel(m.chat), set_channel(m.chat), False)[-1] if not (m.text or m.caption) else True, content_types=["text","photo","video","document","audio","animation","voice","video_note","sticker","poll","location","contact"])
