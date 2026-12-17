@@ -12,7 +12,7 @@ RUN curl -fsSL --retry 3 https://huggingface.co/ggerganov/whisper.cpp/resolve/ma
     && echo "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf  vad.bin" | sha256sum -c -
 
 FROM oven/bun:1 AS bun
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
 RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg libgomp1 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
